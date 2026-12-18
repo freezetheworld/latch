@@ -82,10 +82,23 @@ Errors come back as JSON: `{ "error": "...", "code": "..." }`. A failed `browser
 ## Page actions
 
 - Use `browser_snapshot` before interacting and prefer its element refs for clicks and typing.
+- Keep snapshots small. The default compact form is usually enough. After an action, read the
+  action's `effect` first; if you need more, take `diff: true` rather than a full snapshot. Use
+  `query` (a regular expression such as `download|export`) to find specific controls, and `scope` to
+  read one region. When a modal is open the snapshot scopes to it (`scopedTo`) automatically.
+- Refs stay with their element. If a ref fails with `STALE_REF`, the element was replaced or removed;
+  the error's `suggestion.ref` is the closest current match — check it fits, or take a new snapshot.
+  Never retry the stale ref.
+- `surfaces` lists canvases and iframes: those need `{ x, y }` clicks, guided by a screenshot.
 - Snapshots and element refs cross open shadow roots, so keep using them when an app opens a modal
   or editor inside Shadow DOM; no site-specific JavaScript workaround should be needed.
 - Use `browser_wait_for` after actions that load or update UI. For slow server jobs (rendering,
-  rigging, uploads) pass a long `timeoutMs`, up to 180000, instead of polling in a loop.
+  rigging, uploads) pass a long `timeoutMs`, up to 180000, instead of polling in a loop. To wait out
+  a spinner or "PLEASE WAIT..." text, use `gone: true` with that text. Conditions combine: `text`,
+  `selector`, `urlMatches`, `networkIdle`. On timeout, read the screen summary in the error before
+  doing anything else — it often shows an error message or dialog.
+- Screenshots default to a small JPEG. Prefer snapshots for text; screenshot one element with `ref`
+  when you need to see it, and raise `maxWidth` or use `png` only for fine detail.
 - `elements` only ever describes what is on screen. Check `scroll` in the snapshot before concluding
   a page has no more content, and `textTruncated` before concluding you have read all of it.
 - Use `browser_evaluate` only when snapshot-based actions are insufficient.
@@ -99,8 +112,9 @@ Errors come back as JSON: `{ "error": "...", "code": "..." }`. A failed `browser
   uses the page's only file input (it may be hidden). If the input only appears after clicking an
   “Upload” button, pass that button as `clickRef`. Upload only files the user asked you to upload.
 - **Coordinates:** use `{ x, y }` (viewport CSS pixels) only for canvases, WebGL, maps and similar
-  surfaces with no element to target. Convert from a screenshot by dividing by its `scale`. Check
-  the returned `hit` to confirm you hit what you meant.
+  surfaces with no element to target. Convert from a screenshot point `(px, py)` with
+  `{ x: origin.x + px / scale, y: origin.y + py / scale }`. Check the returned `hit` to confirm you
+  hit what you meant.
 - **Drags:** `browser_drag` with `from`/`to` for sliders, markers, sortable lists, and drag-and-drop.
 - **Keys:** `browser_press_key` takes combos (`Ctrl+A`, `Shift+Tab`, `Meta+Enter`) and `repeat`.
   `browser_type` inserts text in one step; pass `delayMs` for fields that react per keystroke and

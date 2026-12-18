@@ -123,6 +123,13 @@ const optionalTabId = z
       "attached tab in your group. A tab in another agent's group, or in none, fails with " +
       "TAB_NOT_IN_YOUR_GROUP; open your own tab with browser_open instead of retrying.",
   );
+const optionalEffect = z
+  .boolean()
+  .default(true)
+  .describe(
+    "Report what the action changed (`effect`: text that appeared or disappeared, URL change, new " +
+      "dialog or tab). Set false to skip the extra page reads on rapid repeated actions.",
+  );
 const optionalTarget = {
   ref: z.string().optional().describe("Element reference from browser_snapshot, such as e12."),
   selector: z.string().optional().describe("CSS selector, including inside open shadow roots. Prefer a snapshot ref when available."),
@@ -186,11 +193,23 @@ registerBrowserTool("browser_detach", {
 registerBrowserTool("browser_snapshot", {
   title: "Read page state",
   description:
-    "Read the current URL, title, visible text, and visible interactive elements, including " +
-    "content inside open shadow roots. " +
-    "Interactive elements receive refs that can be passed to click and type tools.",
+    "Read the page: URL, title, visible text, and the visible interactive elements with refs to pass " +
+    "to click, type, upload and other tools. Compact by default — one line per element, such as " +
+    "`e14 button \"UPLOAD CHARACTER\"`. When a modal is open the snapshot scopes to it automatically " +
+    "(`scopedTo`). After an action, prefer diff: true, which returns only what changed since your last " +
+    "snapshot of this tab. Use query to find specific elements and text, scope to read one region, and " +
+    "positions: true only when you need coordinates. `surfaces` lists canvases and iframes with their " +
+    "bounds: those need { x, y } clicks. Refs survive re-renders; a ref whose element is gone fails with " +
+    "STALE_REF and names the best current match. Reaches into open shadow roots and same-origin iframes.",
   inputSchema: {
     tabId: optionalTabId,
+    format: z.enum(["compact", "full"]).default("compact").describe("full: one object per element, with positions."),
+    diff: z.boolean().default(false).describe("Only what changed since your last snapshot of this tab."),
+    scope: z.string().optional().describe("A ref or CSS selector: read only that region."),
+    autoScope: z.boolean().default(true).describe("Scope to an open modal automatically."),
+    query: z.string().optional().describe("Case-insensitive regular expression: only elements and text lines that match, e.g. download|export."),
+    positions: z.boolean().default(false).describe("Include each element's viewport bounds."),
+    maxText: z.number().int().min(0).max(100_000).optional().describe("Cap on visible text (default 2000 compact, 20000 full)."),
     maxElements: z.number().int().min(1).max(500).default(200),
   },
 });
@@ -259,6 +278,7 @@ registerBrowserTool("browser_click", {
     clickCount: z.number().int().min(1).max(3).default(1).describe("2 for a double-click."),
     modifiers: modifiersField,
     tabId: optionalTabId,
+    effect: optionalEffect,
   },
 });
 
@@ -290,6 +310,7 @@ registerBrowserTool("browser_drag", {
     holdMs: z.number().int().min(0).max(5_000).default(80).describe("Pause after pressing, before moving."),
     modifiers: modifiersField,
     tabId: optionalTabId,
+    effect: optionalEffect,
   },
 });
 
@@ -308,6 +329,7 @@ registerBrowserTool("browser_type", {
     mode: z.enum(["insert", "keys"]).optional().describe("insert: one Input.insertText. keys: real key events per character."),
     submit: z.boolean().default(false).describe("Press Enter after typing."),
     tabId: optionalTabId,
+    effect: optionalEffect,
   },
 });
 
@@ -322,6 +344,7 @@ registerBrowserTool("browser_press_key", {
     repeat: z.number().int().min(1).max(100).default(1),
     delayMs: z.number().int().min(0).max(2_000).optional().describe("Pause between repeats."),
     tabId: optionalTabId,
+    effect: optionalEffect,
   },
 });
 
@@ -344,6 +367,7 @@ registerBrowserTool("browser_upload", {
     allowSensitive: z.boolean().default(false).describe("Allow a file in a secrets location. Only when the user asked for that exact file."),
     dispatchEvents: z.boolean().default(false).describe("Also fire input and change events, for pages that did not notice the files."),
     tabId: optionalTabId,
+    effect: optionalEffect,
   },
   prepare: ({ paths, allowSensitive, ...rest }) => ({
     ...rest,
@@ -408,11 +432,22 @@ registerBrowserTool("browser_handoff", {
 });
 
 registerBrowserTool("browser_wait_for", {
-  title: "Wait for page content",
-  description: "Wait until a CSS selector is visible or specific text appears on the page.",
+  title: "Wait for the page",
+  description:
+    "Wait until every given condition holds: a selector visible, text present, the URL matching, the " +
+    "network idle — or, with gone: true, the selector or text gone (e.g. a “PLEASE WAIT...” spinner). " +
+    "Use after actions that load or update the page instead of polling with snapshots. For slow server " +
+    "jobs (rendering, rigging, uploads) pass a long timeoutMs. On timeout the error says which " +
+    "conditions failed and what is on screen (top dialog text, visible text), so you can react directly.",
   inputSchema: {
     selector: z.string().optional(),
     text: z.string().optional(),
+    gone: z.boolean().default(false).describe("Wait for the selector and/or text to disappear instead."),
+    urlMatches: z.string().optional().describe("Regular expression (or plain substring) the tab URL must match."),
+    networkIdle: z
+      .object({ idleMs: z.number().int().min(0).max(60_000).default(500) })
+      .optional()
+      .describe("No requests in flight for idleMs."),
     timeoutMs: z
       .number()
       .int()
@@ -429,12 +464,23 @@ server.registerTool(
   {
     title: "Capture a page screenshot",
     description:
-      "Capture the visible viewport or the full page. The result gives devicePixelRatio and scale " +
-      "(screenshot pixels per CSS pixel): divide a point you see in the image by scale to get the " +
-      "{ x, y } that browser_click, browser_hover, and browser_drag take.",
+      "Capture the viewport, the full page, one element (ref or selector), or a clip. Defaults to a " +
+      "JPEG at most 1280 px wide, which is plenty for reading a page; raise maxWidth or use png only " +
+      "when fine detail matters, and prefer browser_snapshot when text is enough. The result gives " +
+      "scale (image pixels per CSS pixel) and origin (viewport CSS pixels of the image's top-left): " +
+      "the point (px, py) in the image is { x: origin.x + px / scale, y: origin.y + py / scale } for " +
+      "browser_click, browser_hover, and browser_drag.",
     inputSchema: {
       tabId: optionalTabId,
       fullPage: z.boolean().default(false),
+      ...optionalTarget,
+      clip: z
+        .object({ x: z.number().min(0), y: z.number().min(0), width: z.number().positive(), height: z.number().positive() })
+        .optional()
+        .describe("A region of the viewport in CSS pixels."),
+      maxWidth: z.number().int().min(100).max(8_000).default(1_280).describe("Downscale to at most this many image pixels wide."),
+      format: z.enum(["jpeg", "png", "webp"]).default("jpeg"),
+      quality: z.number().int().min(1).max(100).default(80).describe("JPEG/WebP quality."),
       agent: optionalAgent,
     },
   },
@@ -458,9 +504,12 @@ server.registerTool(
                 tabId: result.tabId,
                 url: result.url,
                 fullPage: result.fullPage,
+                width: result.width,
+                height: result.height,
                 viewport: result.viewport,
                 devicePixelRatio: result.devicePixelRatio,
                 scale: result.scale,
+                origin: result.origin,
               },
               null,
               2,

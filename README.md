@@ -238,6 +238,40 @@ scrolling in agent tabs (the agent's input is told apart from yours), and:
   the front, and a wait until a condition holds or you click **Done**. The agent cannot act in that
   tab meanwhile. Logins, CAPTCHAs, and payments always go this way.
 
+## Reading the page
+
+Snapshots are built to be cheap to read and safe to act on.
+
+- **Compact by default.** One line per visible interactive element, such as
+  `e14 button "UPLOAD CHARACTER"`, plus up to 2000 characters of visible text. `format: "full"`
+  returns one object per element with positions.
+- **Diffs.** After an action, `diff: true` returns only the elements and text lines that appeared or
+  disappeared since your last snapshot of that tab.
+- **Focus.** `query` keeps only matching elements and lines (`download|export`); `scope` reads one
+  region (a ref or CSS selector). When a modal is open (`role="dialog"`, `aria-modal`, `<dialog open>`)
+  the snapshot scopes to it automatically and says so in `scopedTo`; pass `autoScope: false` to see
+  the whole page.
+- **Surfaces.** Canvases, WebGL and iframes are listed under `surfaces` with their bounds, so the
+  agent knows where `{ x, y }` clicks are needed. Same-origin iframes are read like the rest of the
+  page.
+- **Stable refs.** A ref stays with its element for the life of the document; a later snapshot never
+  hands it to a different element. If the element is replaced or removed, using the ref fails with
+  `STALE_REF` and names the best current match (`suggestion.ref`) instead of clicking the wrong thing.
+
+Actions report their **effect**: `browser_click`, `browser_type`, `browser_press_key`,
+`browser_drag` and `browser_upload` return a short `effect` — text that appeared or disappeared
+near the target, a URL change, a new dialog or tab — so the agent rarely needs a snapshot just to
+see whether something happened. Pass `effect: false` to skip it.
+
+`browser_wait_for` combines conditions — `selector`, `text`, `urlMatches`, `networkIdle` — and
+waits until all of them hold; with `gone: true` it waits for the selector or text to disappear,
+which is the right way to wait out a "PLEASE WAIT..." spinner. `timeoutMs` goes up to 180000. On
+timeout the error lists which conditions failed and what is on screen.
+
+`browser_screenshot` defaults to a JPEG at most 1280 px wide. Pass `ref`/`selector` for one element,
+`clip` for a region, `fullPage` for everything, and `maxWidth`, `format` (`jpeg`, `png`, `webp`) and
+`quality` to trade size for detail.
+
 ## Scrolling
 
 Agent scrolling usually fails for one of two reasons: the agent has no idea there is more page below
@@ -279,7 +313,7 @@ using a real scroll container, a genuine wheel event is sent before giving up.
 | `browser_status` | Check the bridge, versions, and tab attachments; lists `problems` with fixes when something is wrong |
 | `browser_tabs` | List Chrome tabs |
 | `browser_attach` / `browser_detach` | Start or stop controlling a tab |
-| `browser_snapshot` | Read visible text, element refs, and scroll position |
+| `browser_snapshot` | Read the page compactly: refs, visible text, scroll; `diff`, `query`, `scope`, auto-scoped to modals |
 | `browser_scroll` | Scroll the page, a container, or an element into view |
 | `browser_navigate` | Navigate to a URL |
 | `browser_click` | Click an element, a point inside it, or viewport `{x, y}`; right/middle, double-click, modifiers |
@@ -291,8 +325,8 @@ using a real scroll container, a genuine wheel event is sent before giving up.
 | `browser_dialog` | Read, accept, or dismiss an alert/confirm/prompt/“Leave site?” dialog |
 | `browser_handoff` | Hand a step to the user with a banner and a Done button; waits for them |
 | `browser_downloads` / `browser_download_wait` | List downloads from your tabs; wait for the next one and get its path |
-| `browser_wait_for` | Wait for a selector or text, up to 3 minutes |
-| `browser_screenshot` | Capture the viewport or full page |
+| `browser_wait_for` | Wait for a selector/text to appear or be `gone`, a URL, or network idle, up to 3 minutes |
+| `browser_screenshot` | Capture the viewport, full page, one element, or a clip; JPEG ≤ 1280 px wide by default |
 | `browser_console` | Read console messages and JavaScript errors |
 | `browser_network` | Read recent requests and response status |
 | `browser_evaluate` | Run JavaScript in an attached tab |
@@ -305,8 +339,8 @@ Every tool accepts an optional `agent` parameter.
 
 Pointer tools take `{ x, y }` in **CSS pixels of the visible viewport** — the same space as the
 `bounds` in a snapshot. Screenshots are in device pixels, so each one returns `devicePixelRatio` and
-`scale` (screenshot pixels per CSS pixel): a point at `(px, py)` in the image is
-`{ x: px / scale, y: py / scale }`. Every pointer tool returns `hit`, the element actually under the
+`scale` (screenshot pixels per CSS pixel) and `origin` (the viewport point at the image's top-left):
+a point at `(px, py)` in the image is `{ x: origin.x + px / scale, y: origin.y + py / scale }`. Every pointer tool returns `hit`, the element actually under the
 point (through open shadow roots), so an agent can check it hit what it meant to. Use coordinates
 only for canvases, WebGL, maps and similar surfaces; everywhere else a ref or selector is sturdier.
 

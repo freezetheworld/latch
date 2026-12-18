@@ -812,6 +812,11 @@ async function evaluate(tabId, expression, { awaitPromise = false, verbose = fal
   if (response.exceptionDetails) {
     const details = response.exceptionDetails;
     const message = summarizeException(details);
+    const structured = message.indexOf("__LATCH__");
+    if (structured !== -1) {
+      const parsed = JSON.parse(message.slice(structured + "__LATCH__".length));
+      throw browserError(parsed.code, parsed.message, parsed.details ?? undefined);
+    }
     // Latch's own page helpers throw plain messages ("Element not found: ...")
     // whose line numbers point into generated code, so only an agent's own
     // expression gets a position. The full CDP object only on request.
@@ -841,6 +846,7 @@ function functionExpression(fn, ...args) {
   // text helpers. Closed roots remain intentionally inaccessible. Latch's own
   // cursor root is skipped so it never appears in snapshots or wait results.
   return `(() => {
+    // Open shadow roots and same-origin iframe documents, in document order.
     const __latchOpenRoots = () => {
       const roots = [document];
       for (let index = 0; index < roots.length; index += 1) {
@@ -848,9 +854,107 @@ function functionExpression(fn, ...args) {
           if (element.shadowRoot && element.dataset?.latchCursor !== "true") {
             roots.push(element.shadowRoot);
           }
+          if (element.tagName === "IFRAME" || element.tagName === "FRAME") {
+            try {
+              if (element.contentDocument) roots.push(element.contentDocument);
+            } catch {
+              // Cross-origin: not reachable from here.
+            }
+          }
         }
       }
       return roots;
+    };
+    // Structured errors: evaluate() turns these into { code, message, details }.
+    const __latchFail = (code, message, details) => {
+      throw new Error("__LATCH__" + JSON.stringify({ code, message, details }));
+    };
+    // An element's rect in top-level viewport CSS pixels, through iframes.
+    const __latchViewportRect = (element) => {
+      const rect = element.getBoundingClientRect();
+      let left = rect.left;
+      let top = rect.top;
+      let view = element.ownerDocument?.defaultView;
+      while (view && view !== window && view.frameElement) {
+        const frame = view.frameElement;
+        const frameRect = frame.getBoundingClientRect();
+        left += frameRect.left + frame.clientLeft;
+        top += frameRect.top + frame.clientTop;
+        view = frame.ownerDocument?.defaultView;
+      }
+      return { left, top, width: rect.width, height: rect.height, right: left + rect.width, bottom: top + rect.height };
+    };
+    const __latchInFrame = (element) => element.ownerDocument !== document;
+    const __latchStyle = (element) => (element.ownerDocument?.defaultView ?? window).getComputedStyle(element);
+    const __latchText = (value, limit = 80) => String(value ?? "").replace(/\\s+/g, " ").trim().slice(0, limit);
+    const __latchName = (element) => {
+      if (element.getAttribute("aria-label")) return __latchText(element.getAttribute("aria-label"));
+      if (element.labels?.length) return __latchText([...element.labels].map((label) => label.innerText).join(" "));
+      return __latchText(
+        element.alt || element.title || element.placeholder || element.innerText ||
+          (element.type === "password" ? "" : element.value) || "",
+      );
+    };
+    const __latchRole = (element) => element.getAttribute("role") || element.tagName.toLowerCase();
+    // Refs stay with their element for the life of the document: a new
+    // snapshot never hands an old ref to a different element. Each ref's
+    // fingerprint (tag, role, name) is checked whenever it is used.
+    const __latchRefs = () => (window[Symbol.for("latch.refs")] ??= { next: 0, nextScroller: 0, prints: new Map() });
+    const __latchPrint = (element) => ({ tag: element.tagName.toLowerCase(), role: __latchRole(element), name: __latchName(element) });
+    const __latchWords = (name) => new Set(String(name).toLowerCase().split(/[^\\p{L}\\p{N}]+/u).filter((word) => word.length >= 3));
+    const __latchSamePrint = (a, b) => {
+      if (a.tag !== b.tag || a.role !== b.role) return false;
+      if (!a.name || !b.name || a.name === b.name) return true;
+      const words = __latchWords(a.name);
+      return [...__latchWords(b.name)].some((word) => words.has(word));
+    };
+    const __latchDescribe = (print) => print ? \`\${print.role} "\${print.name}"\` : "an element";
+    const __latchFind = (target, refAttribute) => {
+      if (target?.ref) {
+        const element = querySelectorDeep(\`[\${refAttribute}="\${CSS.escape(target.ref)}"]\`);
+        const registry = __latchRefs();
+        const known = registry.prints.get(target.ref);
+        if (element && (!known || __latchSamePrint(known, __latchPrint(element)))) return element;
+        // Stale: say so, and offer the closest element that is still there.
+        let suggestion = null;
+        if (known) {
+          let bestScore = 0;
+          for (const candidate of querySelectorAllDeep(known.tag)) {
+            const print = __latchPrint(candidate);
+            if (print.role !== known.role) continue;
+            const score = print.name === known.name ? 3 : __latchSamePrint(known, print) ? 2 : 0;
+            if (score > bestScore) {
+              bestScore = score;
+              suggestion = candidate;
+            }
+          }
+        }
+        let suggested;
+        if (suggestion) {
+          let ref = suggestion.getAttribute(refAttribute);
+          if (!ref || !registry.prints.has(ref)) {
+            ref = "e" + ++registry.next;
+            suggestion.setAttribute(refAttribute, ref);
+          }
+          registry.prints.set(ref, __latchPrint(suggestion));
+          suggested = { ref, ...__latchPrint(suggestion) };
+        }
+        __latchFail(
+          "STALE_REF",
+          (element
+            ? \`Ref \${target.ref} now names a different element (\${__latchDescribe(__latchPrint(element))}, was \${__latchDescribe(known)}).\`
+            : known
+              ? \`Ref \${target.ref} is stale: \${__latchDescribe(known)} is no longer on the page.\`
+              : \`Ref \${target.ref} is not on this page; it may be from before a navigation.\`) +
+            (suggested ? \` Best current match: \${suggested.ref} \${__latchDescribe(suggested)}.\` : "") +
+            " Take a new snapshot.",
+          { ref: target.ref, was: known, suggestion: suggested },
+        );
+      }
+      if (!target?.selector) __latchFail("INVALID_TARGET", "Provide an element ref from browser_snapshot or a CSS selector.");
+      const element = querySelectorDeep(target.selector);
+      if (!element) __latchFail("ELEMENT_NOT_FOUND", \`Element not found: \${target.selector}\`);
+      return element;
     };
     const querySelectorAllDeep = (selector) => {
       const matches = [];
@@ -1199,11 +1303,21 @@ async function removeLatchCursor(tabId) {
   }
 }
 
-function snapshotPage(maxElements, refAttribute) {
+/**
+ * Reads the page for an agent. Runs in the page.
+ *
+ * Compact by default: one line per element ("e14 button \"UPLOAD CHARACTER\""),
+ * no positions unless asked, no empty fields. When a modal is open the snapshot
+ * scopes to it automatically, because that is what the user is looking at.
+ * Canvases and iframes are listed with their bounds, since those need
+ * coordinate clicks. Same-origin iframes are read like the rest of the page.
+ */
+function snapshotPage(options, refAttribute) {
   const normalize = (value, limit = 240) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, limit);
+  const registry = __latchRefs();
   const isVisible = (element) => {
-    const style = getComputedStyle(element);
-    const rect = element.getBoundingClientRect();
+    const style = __latchStyle(element);
+    const rect = __latchViewportRect(element);
     return (
       style.visibility !== "hidden" &&
       style.display !== "none" &&
@@ -1216,122 +1330,214 @@ function snapshotPage(maxElements, refAttribute) {
       rect.left <= innerWidth
     );
   };
-  const labelFor = (element) => {
-    if (element.getAttribute("aria-label")) return element.getAttribute("aria-label");
-    if (element.labels?.length) return [...element.labels].map((label) => label.innerText).join(" ");
-    return (
-      element.alt ||
-      element.title ||
-      element.placeholder ||
-      element.innerText ||
-      (element.type === "password" ? "" : element.value) ||
-      ""
-    );
+  // Whether `element` sits inside `root`, across shadow and frame boundaries.
+  const within = (root, element) => {
+    for (let node = element; node; ) {
+      if (node === root) return true;
+      node = node.parentNode ?? node.host ?? node.defaultView?.frameElement ?? null;
+      if (node?.nodeType === 9) node = node.defaultView?.frameElement ?? null;
+    }
+    return false;
+  };
+  const assignRef = (element, seen, prefix = "e") => {
+    let ref = element.getAttribute(refAttribute);
+    // A cloned node carries its original's ref; a duplicate gets a new one.
+    if (!ref || !registry.prints.has(ref) || seen.has(ref) || !ref.startsWith(prefix)) {
+      ref = prefix === "s" ? `s${++registry.nextScroller}` : `e${++registry.next}`;
+      element.setAttribute(refAttribute, ref);
+    }
+    seen.add(ref);
+    registry.prints.set(ref, __latchPrint(element));
+    return ref;
+  };
+  const boundsOf = (element) => {
+    const rect = __latchViewportRect(element);
+    return { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) };
   };
 
-  querySelectorAllDeep(`[${refAttribute}]`).forEach((element) => element.removeAttribute(refAttribute));
+  // --- Scope: an explicit ref/selector, else the top open modal.
+  let root = null;
+  let scopedTo = null;
+  if (options.scope) {
+    root = __latchFind(options.scope, refAttribute);
+    scopedTo = { reason: "requested", ...__latchPrint(root) };
+  } else if (options.autoScope !== false) {
+    const modals = querySelectorAllDeep('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]')
+      .filter((element) => element.dataset?.latchCursor !== "true" && isVisible(element));
+    if (modals.length) {
+      root = modals[modals.length - 1];
+      scopedTo = { reason: "modal", ...__latchPrint(root) };
+    }
+  }
+
+  const query = options.query ? new RegExp(options.query, "i") : null;
+  const seen = new Set();
   const selector = [
-    "a[href]",
-    "button",
-    "input",
-    "textarea",
-    "select",
-    "summary",
-    "[role]",
-    "[contenteditable='true']",
-    "[tabindex]:not([tabindex='-1'])",
+    "a[href]", "button", "input", "textarea", "select", "summary", "[role]",
+    "[contenteditable='true']", "[tabindex]:not([tabindex='-1'])",
   ].join(",");
-  const candidates = querySelectorAllDeep(selector).filter(isVisible).slice(0, maxElements);
-  const elements = candidates.map((element, index) => {
-    const ref = `e${index + 1}`;
-    element.setAttribute(refAttribute, ref);
-    const rect = element.getBoundingClientRect();
-    return {
+  const interactive = querySelectorAllDeep(selector)
+    .filter((element) => element.dataset?.latchCursor !== "true")
+    .filter((element) => !root || (element !== root && within(root, element)))
+    .filter(isVisible);
+  const matched = query
+    ? interactive.filter((element) => query.test(`${__latchName(element)} ${element.innerText ?? ""} ${element.value ?? ""}`))
+    : interactive;
+  const truncatedElements = matched.length > options.maxElements;
+  const elements = matched.slice(0, options.maxElements).map((element) => {
+    const ref = assignRef(element, seen);
+    const tag = element.tagName.toLowerCase();
+    const isPassword = tag === "input" && element.type === "password";
+    const entry = {
       ref,
-      tag: element.tagName.toLowerCase(),
-      role: element.getAttribute("role") || element.tagName.toLowerCase(),
-      name: normalize(labelFor(element)),
-      text: normalize(element.innerText),
+      role: __latchRole(element),
+      name: normalize(__latchName(element), 120),
+      tag: tag !== __latchRole(element) ? tag : undefined,
       type: element.getAttribute("type") || undefined,
-      placeholder: normalize(element.getAttribute("placeholder")),
-      value:
-        element instanceof HTMLInputElement && element.type === "password"
-          ? "[password]"
-          : normalize(element.value),
-      disabled: Boolean(element.disabled || element.getAttribute("aria-disabled") === "true"),
-      bounds: {
-        x: Math.round(rect.x),
-        y: Math.round(rect.y),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
-      },
+      value: isPassword ? (element.value ? "[password]" : undefined) : normalize(element.value, 120) || undefined,
+      placeholder: normalize(element.getAttribute("placeholder"), 80) || undefined,
+      checked: element.checked === true ? true : undefined,
+      disabled: element.disabled || element.getAttribute("aria-disabled") === "true" ? true : undefined,
+      expanded: element.getAttribute("aria-expanded") ?? undefined,
+      frame: __latchInFrame(element) ? true : undefined,
+      bounds: options.positions ? boundsOf(element) : undefined,
     };
+    if (entry.placeholder === entry.name) entry.placeholder = undefined;
+    return entry;
   });
 
-  // Where the page is scrolled to, and what else can scroll. Without this a
-  // caller has no way to know there is more page below the fold, and `elements`
-  // only ever describes what is currently on screen.
+  // --- Surfaces that need coordinate clicks, always with their bounds.
+  const surfaces = querySelectorAllDeep("canvas, iframe, frame, embed, object")
+    .filter((element) => (!root || within(root, element)) && isVisible(element))
+    .slice(0, 20)
+    .map((element) => {
+      const tag = element.tagName.toLowerCase();
+      let crossOrigin;
+      if (tag === "iframe" || tag === "frame") {
+        try {
+          crossOrigin = !element.contentDocument;
+        } catch {
+          crossOrigin = true;
+        }
+      }
+      return {
+        ref: assignRef(element, seen),
+        tag,
+        name: normalize(element.getAttribute("aria-label") || element.title || element.id || element.getAttribute("src") || "", 80) || undefined,
+        crossOrigin: crossOrigin || undefined,
+        bounds: boundsOf(element),
+      };
+    });
+
+  // --- Scroll state of the page and of inner containers.
   const overflows = (value) => value === "auto" || value === "scroll" || value === "overlay";
   const scrollStateOf = (element, isPage) => {
     const scrollableY = Math.max(0, element.scrollHeight - element.clientHeight);
-    const scrollableX = Math.max(0, element.scrollWidth - element.clientWidth);
     return {
-      isPage,
-      x: Math.round(element.scrollLeft),
+      isPage: isPage || undefined,
       y: Math.round(element.scrollTop),
       scrollHeight: Math.round(element.scrollHeight),
       clientHeight: Math.round(element.clientHeight),
-      scrollsVertically: scrollableY > 1,
-      scrollsHorizontally: scrollableX > 1,
       atTop: element.scrollTop <= 1,
       atBottom: scrollableY - element.scrollTop <= 1,
       percent: scrollableY > 0 ? Math.round((element.scrollTop / scrollableY) * 100) : 100,
     };
   };
-
   const page = document.scrollingElement || document.documentElement;
   const scrollers = [];
-  let scrollerIndex = 0;
   for (const element of querySelectorAllDeep("*")) {
-    const style = getComputedStyle(element);
+    if (root && !within(root, element)) continue;
+    const style = __latchStyle(element);
     const scrollsDown = overflows(style.overflowY) && element.scrollHeight > element.clientHeight + 1;
     const scrollsAcross = overflows(style.overflowX) && element.scrollWidth > element.clientWidth + 1;
     if (!scrollsDown && !scrollsAcross) continue;
-    const rect = element.getBoundingClientRect();
+    const rect = __latchViewportRect(element);
     if (rect.width < 40 || rect.height < 40) continue;
     const area =
       Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0)) *
       Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
     if (area <= 0) continue;
-    // Reuse the ref this element already has if it is also an interactive one.
-    const ref = element.getAttribute(refAttribute) || `s${++scrollerIndex}`;
-    element.setAttribute(refAttribute, ref);
     scrollers.push({
-      ref,
+      element,
       area,
       tag: element.tagName.toLowerCase(),
-      name: normalize(element.getAttribute("aria-label") || element.id || element.classList[0], 60),
+      name: normalize(element.getAttribute("aria-label") || element.id || element.classList[0], 60) || undefined,
       ...scrollStateOf(element, false),
     });
   }
-  // The biggest on-screen container first: on a page whose window does not
-  // scroll, that is the one "scroll down" will act on.
   scrollers.sort((a, b) => b.area - a.area);
-  scrollers.forEach((entry) => delete entry.area);
+  const topScrollers = scrollers.slice(0, 5).map(({ element, area: _area, ...rest }) => ({
+    ref: element.getAttribute(refAttribute)?.startsWith("e") && seen.has(element.getAttribute(refAttribute))
+      ? element.getAttribute(refAttribute)
+      : assignRef(element, seen, "s"),
+    ...rest,
+  }));
 
-  const fullText = String(innerTextDeep());
+  // --- Visible text, capped; with a query, only the matching lines.
+  const fullText = root
+    ? String(root.innerText ?? root.textContent ?? "")
+    : String(innerTextDeep());
+  const lines = fullText.split("\n").map((line) => normalize(line, 400)).filter(Boolean);
+  const textLines = query ? lines.filter((line) => query.test(line)) : lines;
+  const joined = textLines.join("\n");
+  const text = joined.slice(0, options.maxText);
+
   return {
     url: location.href,
     title: document.title,
     viewport: { width: innerWidth, height: innerHeight, devicePixelRatio },
+    scopedTo: scopedTo ?? undefined,
     scroll: scrollStateOf(page, true),
-    // Inner containers, when the window itself is not what scrolls. Pass one of
-    // these refs to browser_scroll to move that container specifically.
-    scrollers: scrollers.slice(0, 5),
-    text: normalize(fullText, 20_000),
-    textLength: fullText.length,
-    textTruncated: fullText.length > 20_000,
+    scrollers: topScrollers.length ? topScrollers : undefined,
+    surfaces: surfaces.length ? surfaces : undefined,
+    text,
+    textLength: joined.length,
+    textTruncated: joined.length > text.length || undefined,
+    elementCount: matched.length,
+    elementsTruncated: truncatedElements || undefined,
     elements,
+    textLines,
+  };
+}
+
+/** One line per element: `e14 button "UPLOAD CHARACTER" value="x" [disabled] @12,40 120x32`. */
+function compactElementLine(entry) {
+  const parts = [entry.ref, entry.tag ? `${entry.role}(${entry.tag})` : entry.role];
+  if (entry.name) parts.push(JSON.stringify(entry.name));
+  if (entry.type && !["submit", "button"].includes(entry.type)) parts.push(`type=${entry.type}`);
+  if (entry.value !== undefined) parts.push(`value=${JSON.stringify(entry.value)}`);
+  if (entry.placeholder) parts.push(`placeholder=${JSON.stringify(entry.placeholder)}`);
+  if (entry.checked) parts.push("[checked]");
+  if (entry.disabled) parts.push("[disabled]");
+  if (entry.expanded !== undefined) parts.push(`[expanded=${entry.expanded}]`);
+  if (entry.frame) parts.push("[in iframe]");
+  if (entry.bounds) parts.push(`@${entry.bounds.x},${entry.bounds.y} ${entry.bounds.width}x${entry.bounds.height}`);
+  return parts.join(" ");
+}
+
+// Per tab and agent: the last snapshot's element lines and text lines, so a
+// `diff: true` snapshot can return only what changed.
+const lastSnapshots = new Map();
+
+function diffSnapshot(previous, elementLines, textLines) {
+  const before = new Map(previous.elementLines.map((line) => [line.split(" ")[0], line]));
+  const after = new Map(elementLines.map((line) => [line.split(" ")[0], line]));
+  const added = [];
+  const changed = [];
+  for (const [ref, line] of after) {
+    if (!before.has(ref)) added.push(line);
+    else if (before.get(ref) !== line) changed.push(line);
+  }
+  const removed = [...before.keys()].filter((ref) => !after.has(ref));
+  const oldText = new Set(previous.textLines);
+  const newText = new Set(textLines);
+  return {
+    added,
+    changed,
+    removed,
+    textAdded: textLines.filter((line) => !oldText.has(line)).slice(0, 40),
+    textRemoved: previous.textLines.filter((line) => !newText.has(line)).slice(0, 40),
+    unchanged: [...after.keys()].filter((ref) => before.get(ref) === after.get(ref)).length,
   };
 }
 
@@ -1345,14 +1551,48 @@ async function browserSnapshot(params, agent = DEFAULT_AGENT_NAME) {
       note: "A JavaScript dialog is open and blocks the page. Answer it with browser_dialog.",
     };
   }
-  const maxElements = Math.min(Math.max(params.maxElements ?? 200, 1), 500);
-  const snapshot = await evaluate(tabId, functionExpression(snapshotPage, maxElements, REF_ATTRIBUTE));
+  const format = params.format ?? "compact";
+  const scope = typeof params.scope === "string"
+    ? /^[es]\d+$/.test(params.scope) ? { ref: params.scope } : { selector: params.scope }
+    : params.scope ?? null;
+  if (params.query) {
+    try {
+      new RegExp(params.query, "i");
+    } catch (error) {
+      throw browserError("INVALID_TARGET", `query is not a valid regular expression: ${error.message}`);
+    }
+  }
+  const options = {
+    maxElements: clamp(params.maxElements, 1, 500, 200),
+    maxText: clamp(params.maxText, 0, 100_000, format === "compact" ? 2_000 : 20_000),
+    positions: params.positions === true || format === "full",
+    query: params.query || null,
+    scope,
+    autoScope: params.autoScope !== false,
+  };
+  const snapshot = await evaluate(tabId, functionExpression(snapshotPage, options, REF_ATTRIBUTE));
+  const { textLines, elements, ...rest } = snapshot;
+  const elementLines = elements.map(compactElementLine);
+
+  const key = `${tabId}::${agent}`;
+  const previous = lastSnapshots.get(key);
+  lastSnapshots.set(key, { url: snapshot.url, elementLines, textLines });
   recordActivity(
     "read",
-    `Read page state (${snapshot.elements.length} elements, ${snapshot.scroll.percent}% scrolled)`,
+    `Read page state (${elements.length} elements${snapshot.scopedTo ? `, scoped to ${snapshot.scopedTo.reason}` : ""})`,
     { tabId },
   );
-  return { tabId, ...snapshot };
+
+  if (params.diff && previous && previous.url === snapshot.url) {
+    const { text: _text, ...head } = rest;
+    return { tabId, ...head, diff: diffSnapshot(previous, elementLines, textLines) };
+  }
+  return {
+    tabId,
+    ...rest,
+    ...(params.diff ? { note: previous ? "The URL changed, so this is a full snapshot." : "No earlier snapshot to compare with; this is a full one." } : {}),
+    elements: format === "compact" ? elementLines : elements,
+  };
 }
 
 /**
@@ -1397,11 +1637,7 @@ function scrollPage(request, refAttribute) {
   let scroller = null;
   let target = null;
   if (request.ref || request.selector) {
-    const selector = request.ref
-      ? `[${refAttribute}="${CSS.escape(request.ref)}"]`
-      : request.selector;
-    target = querySelectorDeep(selector);
-    if (!target) throw new Error(`Element not found: ${selector}`);
+    target = __latchFind(request, refAttribute);
     // A scrollable element the caller names is scrolled itself. Anything else
     // is brought into view inside whichever container holds it.
     if (scrollable(target)) scroller = target;
@@ -1547,10 +1783,8 @@ async function browserScroll(params, agent = DEFAULT_AGENT_NAME) {
 }
 
 function focusElement(target, refAttribute, clear) {
-  const selector = target.ref ? `[${refAttribute}="${CSS.escape(target.ref)}"]` : target.selector;
-  if (!selector) throw new Error("Provide an element ref from browser_snapshot or a CSS selector.");
-  const element = querySelectorDeep(selector);
-  if (!element) throw new Error(`Element not found: ${selector}`);
+  const element = __latchFind(target, refAttribute);
+  const selector = target.ref ?? target.selector;
   element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   element.focus();
 
@@ -1574,7 +1808,7 @@ function focusElement(target, refAttribute, clear) {
   } else if (typeof element.setSelectionRange === "function") {
     element.setSelectionRange(element.value.length, element.value.length);
   }
-  const rect = element.getBoundingClientRect();
+  const rect = __latchViewportRect(element);
   return {
     tag: element.tagName.toLowerCase(),
     selector,
@@ -1695,63 +1929,214 @@ function pageContains(selector, text) {
   return Boolean(selector || text);
 }
 
+/** What is on screen, in a few lines: for timeouts and handoffs. Runs in the page. */
+function screenSummary() {
+  const clip = (value, limit) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, limit);
+  const modals = querySelectorAllDeep('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]').filter((element) => {
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && element.dataset?.latchCursor !== "true";
+  });
+  const modal = modals[modals.length - 1];
+  return {
+    url: location.href,
+    title: document.title,
+    modal: modal ? { name: __latchName(modal) || undefined, text: clip(modal.innerText, 300) } : undefined,
+    text: clip(innerTextDeep(), 300),
+  };
+}
+
+// --- Network idle ---------------------------------------------------------------
+// Requests in flight per tab, from the Network events Latch already receives.
+// A request open for more than 30 s (long polling, streaming) stops counting.
+const inflightRequests = new Map();
+const lastNetworkActivity = new Map();
+const LONG_REQUEST_MS = 30_000;
+
+function networkStarted(tabId, params) {
+  if (params.type === "WebSocket" || params.type === "EventSource") return;
+  const inflight = inflightRequests.get(tabId) ?? new Map();
+  inflight.set(params.requestId, Date.now());
+  inflightRequests.set(tabId, inflight);
+  lastNetworkActivity.set(tabId, Date.now());
+}
+
+function networkFinished(tabId, requestId) {
+  if (inflightRequests.get(tabId)?.delete(requestId)) lastNetworkActivity.set(tabId, Date.now());
+}
+
+function networkIsIdle(tabId, idleMs) {
+  const now = Date.now();
+  const busy = [...(inflightRequests.get(tabId)?.values() ?? [])].some((startedAt) => now - startedAt < LONG_REQUEST_MS);
+  return !busy && now - (lastNetworkActivity.get(tabId) ?? 0) >= idleMs;
+}
+
+function pageConditions(selector, text) {
+  const result = {};
+  if (selector) {
+    const element = querySelectorDeep(selector);
+    const rect = element?.getBoundingClientRect();
+    result.selector = Boolean(rect && rect.width > 0 && rect.height > 0);
+  }
+  if (text) result.text = innerTextDeep().includes(text);
+  return result;
+}
+
+/**
+ * Waits until every given condition holds: a selector visible (or gone), text
+ * present (or gone), the URL matching, the network idle. On timeout the error
+ * says which conditions failed and what is on screen, so the agent can react
+ * without another call.
+ */
 async function browserWaitFor(params, agent = DEFAULT_AGENT_NAME) {
-  if (!params.selector && !params.text) {
-    throw browserError("INVALID_TARGET", "Provide a selector or text to wait for.");
+  const idleMs = params.networkIdle ? clamp(params.networkIdle.idleMs ?? params.networkIdle, 0, 60_000, 500) : null;
+  if (!params.selector && !params.text && !params.urlMatches && idleMs === null) {
+    throw browserError("INVALID_TARGET", "Provide selector, text, urlMatches, or networkIdle to wait for.");
   }
   const tabId = await resolveAttachedTabId(params.tabId, agent);
-  const timeoutMs = params.timeoutMs ?? 10_000;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() <= deadline) {
-    const found = await evaluate(tabId, functionExpression(pageContains, params.selector, params.text));
-    if (found) {
-      return { tabId, found: true, selector: params.selector, text: params.text };
+  const gone = params.gone === true;
+  let urlTest = null;
+  if (params.urlMatches) {
+    try {
+      const pattern = new RegExp(params.urlMatches);
+      urlTest = (url) => pattern.test(url);
+    } catch {
+      urlTest = (url) => url.includes(params.urlMatches);
     }
-    await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  throw browserError("WAIT_TIMEOUT", `Page condition was not met within ${timeoutMs}ms.`);
+  const timeoutMs = clamp(params.timeoutMs, 100, 180_000, 10_000);
+  const started = Date.now();
+  const deadline = started + timeoutMs;
+  let unmet = [];
+  while (Date.now() <= deadline) {
+    unmet = [];
+    if (params.selector || params.text) {
+      const present = await evaluate(tabId, functionExpression(pageConditions, params.selector, params.text));
+      for (const [name, value] of Object.entries(present)) {
+        if (value === gone) unmet.push(`${name}${gone ? " still present" : " not found"}`);
+      }
+    }
+    let url = null;
+    if (urlTest) {
+      url = (await chrome.tabs.get(tabId)).url;
+      if (!urlTest(url)) unmet.push("urlMatches");
+    }
+    if (idleMs !== null && !networkIsIdle(tabId, idleMs)) unmet.push("networkIdle");
+    if (!unmet.length) {
+      return {
+        tabId,
+        found: true,
+        waitedMs: Date.now() - started,
+        ...(url ? { url } : {}),
+      };
+    }
+    await sleep(200);
+  }
+  const screen = await evaluate(tabId, functionExpression(screenSummary)).catch(() => null);
+  throw browserError(
+    "WAIT_TIMEOUT",
+    `Not met within ${timeoutMs}ms: ${unmet.join(", ")}.` +
+      (screen?.modal ? ` A dialog is open: “${screen.modal.text}”.` : ""),
+    { unmet, screen },
+  );
 }
 
-/** Width of a base64 PNG, read from its IHDR header. */
-function pngWidth(base64) {
-  try {
-    const header = atob(String(base64).slice(0, 32));
-    return ((header.charCodeAt(16) << 24) | (header.charCodeAt(17) << 16) | (header.charCodeAt(18) << 8) | header.charCodeAt(19)) >>> 0;
-  } catch {
-    return null;
+/** The viewport rect of a target, scrolled on screen if needed. Runs in the page. */
+function regionOfTarget(target, refAttribute) {
+  const element = __latchFind(target, refAttribute);
+  let rect = __latchViewportRect(element);
+  if (rect.top < 0 || rect.left < 0 || rect.bottom > innerHeight || rect.right > innerWidth) {
+    element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    rect = __latchViewportRect(element);
   }
+  if (rect.width <= 0 || rect.height <= 0) __latchFail("NOT_VISIBLE", "That element is not visible.");
+  // Clip to the viewport: an element larger than the screen is captured as far as it is visible.
+  const left = Math.max(0, rect.left);
+  const top = Math.max(0, rect.top);
+  return {
+    x: left,
+    y: top,
+    width: Math.min(innerWidth, rect.right) - left,
+    height: Math.min(innerHeight, rect.bottom) - top,
+  };
 }
 
+/**
+ * Captures the viewport, the full page, one element, or a clip, downscaled to
+ * maxWidth and encoded as JPEG by default: a 2560 px PNG costs several times
+ * the context an agent usually needs. `scale` is image pixels per CSS pixel and
+ * `origin` is where the image's top-left sits in viewport CSS pixels, so
+ * { x: origin.x + px / scale, y: origin.y + py / scale } is what pointer tools take.
+ */
 async function browserScreenshot(params, agent = DEFAULT_AGENT_NAME) {
   const tabId = await resolveAttachedTabId(params.tabId, agent);
-  const captureParams = { format: "png", captureBeyondViewport: Boolean(params.fullPage) };
-  if (params.fullPage) {
-    const metrics = await sendDebuggerCommand(tabId, "Page.getLayoutMetrics");
+  const format = params.format ?? "jpeg";
+  if (!["jpeg", "png", "webp"].includes(format)) throw browserError("INVALID_TARGET", `Unknown format: ${format}`);
+  const maxWidth = clamp(params.maxWidth, 100, 8_000, 1_280);
+  const view = await evaluate(tabId, "({ width: innerWidth, height: innerHeight, devicePixelRatio })");
+  const dpr = view.devicePixelRatio || 1;
+  const metrics = await sendDebuggerCommand(tabId, "Page.getLayoutMetrics");
+  const layout = metrics.cssLayoutViewport ?? metrics.layoutViewport ?? { pageX: 0, pageY: 0 };
+
+  let region;
+  let origin = null;
+  if (params.ref || params.selector) {
+    region = await evaluate(tabId, functionExpression(regionOfTarget, { ref: params.ref, selector: params.selector }, REF_ATTRIBUTE));
+    origin = { x: region.x, y: region.y };
+  } else if (params.clip) {
+    const { x = 0, y = 0, width, height } = params.clip;
+    if (!(width > 0 && height > 0) || x < 0 || y < 0 || x + width > view.width + 1 || y + height > view.height + 1) {
+      throw browserError("OUT_OF_VIEWPORT", `clip must lie inside the ${view.width}x${view.height} viewport (CSS pixels).`);
+    }
+    region = { x, y, width, height };
+    origin = { x, y };
+  } else if (params.fullPage) {
     const size = metrics.cssContentSize ?? metrics.contentSize;
-    captureParams.clip = {
-      x: 0,
-      y: 0,
-      width: Math.ceil(size.width),
-      height: Math.ceil(size.height),
-      scale: 1,
-    };
+    region = { x: 0, y: 0, width: Math.ceil(size.width), height: Math.ceil(size.height) };
+  } else {
+    region = { x: 0, y: 0, width: view.width, height: view.height };
+    origin = { x: 0, y: 0 };
   }
+  // Re-read the scroll offset: capturing an element may have scrolled it into view.
+  const scrollNow = params.ref || params.selector
+    ? (await sendDebuggerCommand(tabId, "Page.getLayoutMetrics")).cssLayoutViewport ?? layout
+    : layout;
+
+  const clipScale = Math.min(1, maxWidth / (region.width * dpr));
+  const captureParams = {
+    format,
+    ...(format === "png" ? {} : { quality: clamp(params.quality, 1, 100, 80) }),
+    captureBeyondViewport: Boolean(params.fullPage),
+    clip: {
+      // CDP clips are in document coordinates.
+      x: params.fullPage ? 0 : region.x + (scrollNow.pageX ?? 0),
+      y: params.fullPage ? 0 : region.y + (scrollNow.pageY ?? 0),
+      width: region.width,
+      height: region.height,
+      scale: clipScale,
+    },
+  };
   const result = await sendDebuggerCommand(tabId, "Page.captureScreenshot", captureParams);
   const tab = await chrome.tabs.get(tabId);
-  const view = await evaluate(tabId, "({ width: innerWidth, height: innerHeight, devicePixelRatio })").catch(() => null);
-  const imageWidth = pngWidth(result.data);
-  recordActivity("read", `Captured ${params.fullPage ? "full-page" : "viewport"} screenshot`, { tabId });
+  const scale = Math.round(dpr * clipScale * 1000) / 1000;
+  recordActivity(
+    "read",
+    `Captured ${params.ref || params.selector ? "element" : params.clip ? "clip" : params.fullPage ? "full-page" : "viewport"} screenshot`,
+    { tabId },
+  );
   return {
     tabId,
     url: tab.url,
     fullPage: Boolean(params.fullPage),
-    mimeType: "image/png",
+    mimeType: `image/${format}`,
     data: result.data,
-    viewport: view ? { width: view.width, height: view.height } : undefined,
-    devicePixelRatio: view?.devicePixelRatio,
-    // Screenshot pixels per CSS pixel: divide a point in the image by this to
-    // get the { x, y } that pointer tools take.
-    scale: view && imageWidth ? Math.round((imageWidth / (params.fullPage ? imageWidth / (view.devicePixelRatio || 1) : view.width)) * 1000) / 1000 : undefined,
+    width: Math.round(region.width * dpr * clipScale),
+    height: Math.round(region.height * dpr * clipScale),
+    viewport: { width: view.width, height: view.height },
+    devicePixelRatio: dpr,
+    scale,
+    // Viewport CSS pixels of the image's top-left; null for a full-page image,
+    // whose pixels map to document coordinates instead.
+    origin,
   };
 }
 
@@ -2147,15 +2532,14 @@ function resolvePointTarget(target, refAttribute) {
   let x;
   let y;
   if (target.ref || target.selector) {
-    const selector = target.ref ? `[${refAttribute}="${CSS.escape(target.ref)}"]` : target.selector;
-    const element = querySelectorDeep(selector);
-    if (!element) throw new Error(`Element not found: ${selector}`);
-    let rect = element.getBoundingClientRect();
+    const element = __latchFind(target, refAttribute);
+    const selector = target.ref ?? target.selector;
+    let rect = __latchViewportRect(element);
     if (rect.top < 0 || rect.left < 0 || rect.bottom > innerHeight || rect.right > innerWidth) {
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      rect = element.getBoundingClientRect();
+      rect = __latchViewportRect(element);
     }
-    if (rect.width <= 0 || rect.height <= 0) throw new Error(`Element is not visible: ${selector}`);
+    if (rect.width <= 0 || rect.height <= 0) __latchFail("NOT_VISIBLE", `Element is not visible: ${selector}`);
     x = rect.left + (Number.isFinite(target.offsetX) ? target.offsetX : rect.width / 2);
     y = rect.top + (Number.isFinite(target.offsetY) ? target.offsetY : rect.height / 2);
   } else if (Number.isFinite(target.x) && Number.isFinite(target.y)) {
@@ -2165,7 +2549,8 @@ function resolvePointTarget(target, refAttribute) {
     throw new Error("Provide a ref, a selector, or x and y.");
   }
   if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)) {
-    throw new Error(
+    __latchFail(
+      "OUT_OF_VIEWPORT",
       `Point (${Math.round(x)}, ${Math.round(y)}) is outside the viewport (${innerWidth}x${innerHeight} CSS px). ` +
         "Coordinates are CSS pixels of the visible viewport; scroll the target into view first.",
     );
@@ -2176,10 +2561,30 @@ function resolvePointTarget(target, refAttribute) {
 /** The element actually under a point, piercing open shadow roots. Runs in the page. */
 function describeElementAt(x, y, refAttribute) {
   let element = document.elementFromPoint(x, y);
-  while (element?.shadowRoot) {
-    const inner = element.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === element) break;
-    element = inner;
+  let frameDepth = 0;
+  for (;;) {
+    if (element?.shadowRoot) {
+      const inner = element.shadowRoot.elementFromPoint(x, y);
+      if (inner && inner !== element) {
+        element = inner;
+        continue;
+      }
+    }
+    if (element && (element.tagName === "IFRAME" || element.tagName === "FRAME")) {
+      let inner = null;
+      try {
+        const frameRect = __latchViewportRect(element);
+        inner = element.contentDocument?.elementFromPoint(x - frameRect.left - element.clientLeft, y - frameRect.top - element.clientTop);
+      } catch {
+        // Cross-origin: report the iframe itself.
+      }
+      if (inner) {
+        element = inner;
+        frameDepth += 1;
+        continue;
+      }
+    }
+    break;
   }
   if (!element) return null;
   const text = String(element.innerText ?? element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
@@ -2192,6 +2597,7 @@ function describeElementAt(x, y, refAttribute) {
     name: element.getAttribute("aria-label") || undefined,
     text: text || undefined,
     draggable: element.closest?.('[draggable="true"]') ? true : undefined,
+    inFrame: frameDepth > 0 ? true : undefined,
   };
 }
 
@@ -2559,9 +2965,8 @@ function findFileInputs(target, refAttribute) {
     label: String(input.labels?.[0]?.innerText || input.getAttribute("aria-label") || "").trim().slice(0, 60) || undefined,
   });
   if (target.ref || target.selector) {
-    const selector = target.ref ? `[${refAttribute}="${CSS.escape(target.ref)}"]` : target.selector;
-    const element = querySelectorDeep(selector);
-    if (!element) throw new Error(`Element not found: ${selector}`);
+    const element = __latchFind(target, refAttribute);
+    const selector = target.ref ?? target.selector;
     // Real file inputs are usually hidden behind a styled button or label, so
     // visibility is not required, and a label or wrapper resolves to its input.
     let input = element.matches('input[type="file"]') ? element : null;
@@ -2569,7 +2974,8 @@ function findFileInputs(target, refAttribute) {
     input ??= element.closest?.("label")?.control?.type === "file" ? element.closest("label").control : null;
     input ??= element.querySelector?.('input[type="file"]') ?? null;
     if (!input) {
-      throw new Error(
+      __latchFail(
+        "NOT_A_FILE_INPUT",
         `${selector} is not a file input and does not contain one. Pass the input (it may be hidden), ` +
           "or pass clickRef/clickSelector to click the button that opens the file chooser.",
       );
@@ -3074,6 +3480,113 @@ function handoffDoneClicked(tabId, payload) {
   }
 }
 
+// --- What an action changed ------------------------------------------------------
+// Click, type, upload, drag and key results carry `effect`: a URL change, a
+// modal that opened or closed, a new tab, and a one-line text diff of the
+// region the action touched. An agent rarely needs a second snapshot just to
+// learn whether its click worked.
+const REGION_ATTRIBUTE = "data-latch-region";
+
+/** Marks (on `before`) and reads the region an action touches. Runs in the page. */
+function actionRegionState(target, refAttribute, regionAttribute, phase) {
+  const modals = querySelectorAllDeep('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]').filter((element) => {
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && element.dataset?.latchCursor !== "true";
+  });
+  const modal = modals[modals.length - 1] ?? null;
+  let region = null;
+  if (phase === "before") {
+    for (const old of querySelectorAllDeep(`[${regionAttribute}]`)) old.removeAttribute(regionAttribute);
+    let element = null;
+    try {
+      if (target && (target.ref || target.selector)) element = __latchFind(target, refAttribute);
+      else if (target && Number.isFinite(target.x)) element = document.elementFromPoint(target.x, target.y);
+    } catch {
+      element = null;
+    }
+    element ??= document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+    region =
+      element?.closest?.('dialog, [role="dialog"], [aria-modal="true"], form, section, article, main, [role="main"]') ??
+      modal ??
+      document.body;
+    region?.setAttribute(regionAttribute, "1");
+  } else {
+    region = querySelectorDeep(`[${regionAttribute}]`);
+    region?.removeAttribute(regionAttribute);
+  }
+  return {
+    url: location.href,
+    title: document.title,
+    modal: modal ? __latchName(modal) || __latchText(modal.innerText, 60) || "dialog" : null,
+    regionFound: Boolean(region),
+    text: String(region?.innerText ?? document.body?.innerText ?? "").slice(0, 6_000),
+  };
+}
+
+function textChangeLine(before, after) {
+  const lines = (text) => text.split("\n").map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean);
+  const old = lines(before);
+  const now = lines(after);
+  const oldSet = new Set(old);
+  const nowSet = new Set(now);
+  const added = now.filter((line) => !oldSet.has(line)).slice(0, 2);
+  const removed = old.filter((line) => !nowSet.has(line)).slice(0, 2);
+  const parts = [
+    ...added.map((line) => `+ “${line.slice(0, 80)}”`),
+    ...removed.map((line) => `− “${line.slice(0, 80)}”`),
+  ];
+  return parts.length ? parts.join("  ").slice(0, 240) : null;
+}
+
+const EFFECT_COMMANDS = {
+  browser_click: (params) => params,
+  browser_type: (params) => params,
+  browser_press_key: () => null,
+  browser_drag: (params) => params.to,
+  browser_upload: (params) => (params.clickRef || params.clickSelector ? { ref: params.clickRef, selector: params.clickSelector } : params),
+};
+
+async function regionState(tabId, target, phase) {
+  return evaluate(tabId, functionExpression(actionRegionState, target ?? null, REF_ATTRIBUTE, REGION_ATTRIBUTE, phase));
+}
+
+async function describeEffect(tabId, before, result) {
+  if (result?.dialog) return { dialogOpened: result.dialog.type };
+  const read = async () => {
+    try {
+      return await regionState(tabId, null, "after");
+    } catch {
+      // Mid-navigation: the tab's URL is still known.
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      return tab ? { url: tab.url, title: tab.title, loading: true } : null;
+    }
+  };
+  const changedFrom = (after) =>
+    after && (after.url !== before.url || after.modal !== before.modal || after.loading || (after.text !== undefined && after.text !== before.text));
+  await sleep(200);
+  let after = await read();
+  if (!changedFrom(after) && !result?.openedTabId) {
+    // Give a slower page one more beat before calling it a no-op.
+    await sleep(300);
+    after = await read();
+  }
+  if (!after) return undefined;
+  const effect = {};
+  if (after.url !== before.url) effect.navigated = after.url;
+  if (after.loading) effect.loading = true;
+  if (before.modal !== after.modal && !after.loading) {
+    if (after.modal) effect.modalOpened = after.modal;
+    if (before.modal) effect.modalClosed = before.modal;
+  }
+  if (result?.openedTabId) effect.newTab = result.openedTabId;
+  if (!after.loading && after.text !== undefined && after.url === before.url) {
+    const line = textChangeLine(before.text, after.text);
+    if (line) effect.text = line;
+  }
+  if (!Object.keys(effect).length) effect.changed = false;
+  return effect;
+}
+
 // The status an agent shows while a command runs, and the one it settles on
 // when the command succeeds. Attaching rests on "connected" and detaching on
 // "idle"; everything else rests on "done".
@@ -3143,8 +3656,8 @@ async function dispatchBrowserCommand(method, params) {
   }
 
   const run = async () => {
-    if (POLITE_COMMANDS.has(method) || method === "browser_handoff") {
-      let tabId = null;
+    let tabId = null;
+    if (POLITE_COMMANDS.has(method) || method === "browser_handoff" || EFFECT_COMMANDS[method]) {
       try {
         tabId = await resolveAttachedTabId(request.tabId, agent);
       } catch {
@@ -3160,7 +3673,15 @@ async function dispatchBrowserCommand(method, params) {
         if (POLITE_COMMANDS.has(method)) await waitForUserQuiet(tabId);
       }
     }
-    const result = await command(request, agent);
+    let before = null;
+    if (tabId !== null && EFFECT_COMMANDS[method] && request.effect !== false && !pendingDialogs.has(tabId)) {
+      before = await regionState(tabId, EFFECT_COMMANDS[method](request), "before").catch(() => null);
+    }
+    let result = await command(request, agent);
+    if (before && result && Number.isInteger(result.tabId)) {
+      const effect = await describeEffect(result.tabId, before, result).catch(() => undefined);
+      if (effect) result = { ...result, effect };
+    }
     // Every tab-scoped result says whether the human is sharing the tab.
     return result && Number.isInteger(result.tabId) ? { ...result, ...userActivityFor(result.tabId) } : result;
   };
@@ -3238,7 +3759,10 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       url: params.entry.url,
       lineNumber: params.entry.lineNumber,
     });
+  } else if (method === "Network.loadingFinished") {
+    networkFinished(tabId, params.requestId);
   } else if (method === "Network.requestWillBeSent") {
+    networkStarted(tabId, params);
     const entries = networkEntries.get(tabId) ?? new Map();
     entries.set(params.requestId, {
       requestId: params.requestId,
@@ -3263,6 +3787,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     entries.set(params.requestId, entry);
     networkEntries.set(tabId, entries);
   } else if (method === "Network.loadingFailed") {
+    networkFinished(tabId, params.requestId);
     const entries = networkEntries.get(tabId) ?? new Map();
     const entry = entries.get(params.requestId) ?? { requestId: params.requestId };
     Object.assign(entry, { failed: true, errorText: params.errorText, canceled: params.canceled });
@@ -3383,6 +3908,9 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  inflightRequests.delete(tabId);
+  lastNetworkActivity.delete(tabId);
+  for (const key of lastSnapshots.keys()) if (key.startsWith(`${tabId}::`)) lastSnapshots.delete(key);
   pendingDialogs.delete(tabId);
   lastUserInputAt.delete(tabId);
   handoffs.delete(tabId);

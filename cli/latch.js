@@ -14,7 +14,8 @@ Commands:
   tabs                                List all Chrome tabs
   attach [--tab-id N]                 Attach to a tab (active tab if no ID)
   detach [--tab-id N]                 Detach from a tab
-  snapshot [--max-elements N]         Read page state with element refs
+  snapshot [--diff] [--scope eN|CSS] [--query REGEX] [--positions] [--format compact|full]
+           [--max-text N] [--max-elements N]  Read page state with element refs
   scroll [down|up|top|bottom|left|right] [--amount N] [--ref eN | --selector CSS]
   navigate <url> [--timeout-ms N]     Navigate to a URL
   click [--ref eN | --selector CSS | --x X --y Y] [--offset-x N --offset-y N]
@@ -30,8 +31,9 @@ Commands:
   downloads [--folder SUBFOLDER] [--limit N]    List downloads started in your tabs
   handoff <message> [--text T | --selector CSS] [--timeout-ms N]  Hand a step to the user
   download-wait [--timeout-ms N]      Wait for your next download and print its path
-  wait-for [--selector CSS | --text TEXT] [--timeout-ms N]  Wait for content
-  screenshot [--full-page] [--save PATH]  Capture screenshot
+  wait-for [--selector CSS] [--text TEXT] [--gone] [--url-matches RE] [--network-idle-ms N] [--timeout-ms N]
+  screenshot [--full-page | --ref eN | --selector CSS | --clip x,y,w,h] [--max-width N]
+             [--format jpeg|png|webp] [--quality N] [--save PATH]
   console [--clear]                   Read console messages
   network [--clear]                   Read network activity
   evaluate <expression> [--verbose]   Evaluate JavaScript
@@ -82,6 +84,19 @@ const OPTIONS = {
   "--limit": ["limit", "int"],
   "--text": ["text", "string"],
   "--save": ["save", "string"],
+  "--format": ["format", "string"],
+  "--scope": ["scope", "string"],
+  "--query": ["query", "string"],
+  "--max-text": ["maxText", "int"],
+  "--url-matches": ["urlMatches", "string"],
+  "--network-idle-ms": ["networkIdleMs", "int"],
+  "--max-width": ["maxWidth", "int"],
+  "--quality": ["quality", "int"],
+  "--clip": ["clip", "list"],
+  "--diff": ["diff", true],
+  "--positions": ["positions", true],
+  "--gone": ["gone", true],
+  "--no-effect": ["effect", false],
   "--full-page": ["fullPage", true],
   "--clear": ["clear", true],
   "--no-clear": ["clear", false],
@@ -156,8 +171,14 @@ function buildParams(command, options, positional) {
   // Every request names its agent; the extension groups tabs by that name.
   // The session id lets the extension tell two shells running the same agent
   // apart, so the second one gets a callsign instead of a duplicate name.
-  const { agent, save: _save, allowSensitive, ...rest } = options;
+  const { agent, save: _save, allowSensitive, networkIdleMs, clip, ...rest } = options;
   const p = { ...rest, agent: resolveAgentName(agent), session: resolveSessionId() };
+  if (networkIdleMs !== undefined) p.networkIdle = { idleMs: networkIdleMs };
+  if (clip) {
+    const [x, y, width, height] = clip.map(Number);
+    if (![x, y, width, height].every(Number.isFinite)) fail("--clip takes x,y,width,height");
+    p.clip = { x, y, width, height };
+  }
   const required = (label) => positional[0] ?? fail(`${label} is required`);
 
   switch (command) {
