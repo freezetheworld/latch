@@ -112,6 +112,17 @@ Errors come back as JSON: `{ "error": "...", "code": "..." }`. A failed `browser
 - **Downloads:** after the click that starts one, call `browser_download_wait`; it returns the final
   `path`.
 
+## The user shares your tabs
+
+- Results carry `userActiveRecently`. When it is true, the user touched the page; re-read it before
+  assuming your last action caused what you see.
+- `USER_ACTIVE` means the user is working in that tab right now. Wait a few seconds and retry, or
+  ask them. Do not loop on it.
+- Use `browser_handoff` whenever a step needs the human: logins, CAPTCHAs, payments, two-factor
+  codes, or a fiddly manual step you cannot do reliably. Tell them exactly what to do in `message`;
+  pass `until: "text"` or `until: "selector"` when you can detect completion, otherwise they click
+  Done. Never attempt CAPTCHAs or type passwords yourself.
+
 ## Scrolling
 
 Use `browser_scroll`, not `browser_evaluate` with `window.scrollBy` — the window is often not what

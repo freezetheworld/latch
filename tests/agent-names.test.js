@@ -35,7 +35,7 @@ function loadBackground(stored = {}) {
     },
   };
 
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, Date, URL });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, Date, URL, crypto });
   const exposed = [
     "claimAgentName",
     "agentSessions",

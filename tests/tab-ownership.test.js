@@ -11,7 +11,7 @@ import vm from "node:vm";
  * These tests drive the real background.js against a fake Chrome tab world to
  * prove the lock holds at every place a tab changes hands.
  */
-function loadBackground() {
+function loadBackground({ localSettings = {} } = {}) {
   const source = fs.readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
   const listener = () => ({ addListener() {}, removeListener() {} });
 
@@ -106,7 +106,10 @@ function loadBackground() {
         return { onMessage: listener(), onDisconnect: listener(), postMessage() {}, disconnect() {} };
       },
     },
-    storage: { session: { async get() { return {}; }, async set() {} } },
+    storage: {
+      session: { async get() { return {}; }, async set() {} },
+      local: { async get() { return localSettings; }, async set() {} },
+    },
     downloads: {
       onCreated: listener(),
       onChanged: listener(),
@@ -115,7 +118,7 @@ function loadBackground() {
     },
   };
 
-  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, Date, URL });
+  const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, Date, URL, crypto });
   const exposed = [
     "claimAgentName",
     "attachTab",
@@ -129,6 +132,9 @@ function loadBackground() {
     "dispatchBrowserCommand",
     "downloadStartedIn",
     "attributeDownload",
+    "markAgentInput",
+    "userInputSeen",
+    "userActivityFor",
     "functionExpression",
     "tabAgents",
     "attachedTabs",
@@ -470,4 +476,41 @@ test("downloads are only visible to the agent whose tab started them", async () 
   assert.deepEqual([...mine.downloads.map((d) => d.id)], [7]);
   const theirs = await latch.dispatchBrowserCommand("browser_downloads", { agent: "Intruder", session: "session-intruder" });
   assert.equal(theirs.downloads.length, 0);
+});
+
+// Agent input arrives through CDP as trusted events, exactly like the user's.
+// Only the agent's own input window tells them apart.
+test("the agent's own input is not mistaken for the user's", async () => {
+  const latch = loadBackground();
+  const tabId = latch.addTab();
+  latch.markAgentInput(tabId);
+  latch.userInputSeen(tabId);
+  assert.equal(latch.userActivityFor(tabId).userActiveRecently, false);
+
+  // The same event a moment after the agent's window closes is the user's.
+  latch.userInputSeen(tabId, Date.now() + 1_000);
+  assert.equal(latch.userActivityFor(tabId).userActiveRecently, true);
+});
+
+test("polite mode defers actions while the user is active, not while the agent is", async () => {
+  const latch = loadBackground({ localSettings: { politeMaxWaitMs: 200 } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const agent = latch.claimAgentName("Polite Agent", "session-polite");
+  const call = (method, params = {}) =>
+    latch.dispatchBrowserCommand(method, { ...params, agent: "Polite Agent", session: "session-polite" });
+
+  const busy = latch.addTab();
+  await latch.attachTab(busy, agent);
+  latch.userInputSeen(busy, Date.now() + 600);
+  await assert.rejects(() => call("browser_close_tab", { tabId: busy }), (error) => error.code === "USER_ACTIVE");
+  // Reading is never deferred, and results report the user's activity.
+  const status = await call("browser_console", { tabId: busy });
+  assert.equal(status.userActiveRecently, true);
+
+  const quiet = latch.addTab();
+  await latch.attachTab(quiet, agent);
+  latch.markAgentInput(quiet);
+  latch.userInputSeen(quiet);
+  const closed = await call("browser_close_tab", { tabId: quiet });
+  assert.equal(closed.closed, true);
 });

@@ -388,6 +388,25 @@ registerBrowserTool("browser_download_wait", {
   },
 });
 
+registerBrowserTool("browser_handoff", {
+  title: "Hand a step to the user",
+  description:
+    "Use when a step needs the human: logging in, a CAPTCHA, a payment, a judgement call, or a fiddly " +
+    "manual action you cannot do reliably. Shows a banner in your tab (“<agent> needs you: <message>”) " +
+    "with a Done button, brings the tab to the front, and waits until the condition holds or the user " +
+    "clicks Done. until: text or selector waits for that to appear; manual waits for Done. Never try " +
+    "to solve CAPTCHAs or enter passwords yourself; hand them off.",
+  inputSchema: {
+    message: z.string().min(1).max(300).describe("What the user should do, e.g. “Sign in, then click Done”."),
+    until: z.enum(["manual", "text", "selector"]).optional().describe("Default: selector or text if given, else manual."),
+    text: z.string().optional().describe("With until: text — finish when this text appears."),
+    selector: z.string().optional().describe("With until: selector — finish when this element is visible."),
+    timeoutMs: z.number().int().min(1_000).max(1_800_000).default(300_000).describe("How long to wait for the user (default 5 minutes)."),
+    activate: z.boolean().default(true).describe("Bring the tab to the front."),
+    tabId: optionalTabId,
+  },
+});
+
 registerBrowserTool("browser_wait_for", {
   title: "Wait for page content",
   description: "Wait until a CSS selector is visible or specific text appears on the page.",

@@ -34,6 +34,7 @@ test("MCP server advertises the complete browser tool set", async () => {
         "browser_downloads",
         "browser_drag",
         "browser_evaluate",
+        "browser_handoff",
         "browser_hover",
         "browser_navigate",
         "browser_network",

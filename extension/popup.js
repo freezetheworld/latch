@@ -128,3 +128,10 @@ chrome.runtime.onMessage.addListener((message) => {
 });
 
 refresh();
+
+// Polite mode: agents defer actions in a tab you touched in the last 2 seconds.
+const polite = el("polite");
+chrome.storage.local.get("politeMode").then(({ politeMode }) => {
+  polite.checked = politeMode !== false;
+});
+polite.addEventListener("change", () => chrome.storage.local.set({ politeMode: polite.checked }));

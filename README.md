@@ -223,6 +223,21 @@ agent's colour swatch.
 - Only groups titled after an agent seen this session are adopted, so your own groups
   (`Work`, `Reading`, ...) are never taken over.
 
+## Sharing a tab with you
+
+You and an agent can work in the same tab. Latch watches for your own clicks, key presses, and
+scrolling in agent tabs (the agent's input is told apart from yours), and:
+
+- every tab result carries `userActiveRecently` and `secondsSinceUserInput`, so an agent can tell
+  that the page changed because you touched it;
+- **polite mode** (on by default; toggle it in the popup) makes an agent wait while you have been
+  active in its tab in the last 2 seconds, and give up after 10 seconds with `USER_ACTIVE`, telling
+  it to wait or ask you. Reading the page is never delayed;
+- `browser_handoff` turns “please do this step for me” into one round trip: a banner in the tab
+  (“Claude Code needs you: drag the markers onto the elbows, then click Done”), the tab brought to
+  the front, and a wait until a condition holds or you click **Done**. The agent cannot act in that
+  tab meanwhile. Logins, CAPTCHAs, and payments always go this way.
+
 ## Scrolling
 
 Agent scrolling usually fails for one of two reasons: the agent has no idea there is more page below
@@ -274,6 +289,7 @@ using a real scroll container, a genuine wheel event is sent before giving up.
 | `browser_press_key` | A key or combo (`Ctrl+A`, `Shift+Tab`, `Meta+Enter`), with `repeat` |
 | `browser_upload` | Put local files into a file input, or answer the chooser a button opens |
 | `browser_dialog` | Read, accept, or dismiss an alert/confirm/prompt/“Leave site?” dialog |
+| `browser_handoff` | Hand a step to the user with a banner and a Done button; waits for them |
 | `browser_downloads` / `browser_download_wait` | List downloads from your tabs; wait for the next one and get its path |
 | `browser_wait_for` | Wait for a selector or text, up to 3 minutes |
 | `browser_screenshot` | Capture the viewport or full page |

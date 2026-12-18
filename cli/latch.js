@@ -28,6 +28,7 @@ Commands:
          [--allow-sensitive] [--dispatch-events]
   dialog [accept|dismiss] [--prompt-text TEXT]  Read or answer a JavaScript dialog
   downloads [--folder SUBFOLDER] [--limit N]    List downloads started in your tabs
+  handoff <message> [--text T | --selector CSS] [--timeout-ms N]  Hand a step to the user
   download-wait [--timeout-ms N]      Wait for your next download and print its path
   wait-for [--selector CSS | --text TEXT] [--timeout-ms N]  Wait for content
   screenshot [--full-page] [--save PATH]  Capture screenshot
@@ -178,6 +179,9 @@ function buildParams(command, options, positional) {
     case "evaluate":
       p.expression = required("Expression");
       break;
+    case "handoff":
+      p.message = required("Message");
+      break;
     case "drag":
       p.from = parsePointArgument(positional[0]);
       p.to = parsePointArgument(positional[1]);
@@ -216,6 +220,7 @@ const COMMAND_MAP = {
   dialog: "browser_dialog",
   downloads: "browser_downloads",
   "download-wait": "browser_download_wait",
+  handoff: "browser_handoff",
   "wait-for": "browser_wait_for",
   screenshot: "browser_screenshot",
   console: "browser_console",

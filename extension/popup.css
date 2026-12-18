@@ -54,3 +54,12 @@ button:disabled { opacity: .45; cursor: default; }
 .hidden { display: none; }
 .error { margin: 8px 0 0; font-size: 12px; color: var(--err); min-height: 0; }
 .error:empty { display: none; }
+
+.polite {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #555;
+}

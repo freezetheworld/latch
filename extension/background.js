@@ -708,6 +708,7 @@ async function attachTabOnce(requestedTabId, agent = DEFAULT_AGENT_NAME, { takeo
       sendDebuggerCommand(tabId, "Log.enable"),
       sendDebuggerCommand(tabId, "Network.enable"),
     ]);
+    await installUserActivityWatch(tabId);
 
     recordActivity("attach", `Attached “${tab.title || tab.url}”`, { tabId, url: tab.url });
   }
@@ -1837,6 +1838,13 @@ async function browserStatus(_params, agent = null) {
     connected: Boolean(nativePort),
     extension: await extensionInfo(),
     dialogs: await dialogsForAgent(agent),
+    politeMode: politeSettings.politeMode,
+    userActivity: Object.fromEntries(
+      [...attachedTabs].filter((tabId) => !agent || tabAgents.get(tabId) === agent).map((tabId) => [tabId, userActivityFor(tabId)]),
+    ),
+    handoffs: Object.fromEntries(
+      [...handoffs].filter(([, entry]) => !agent || entry.agent === agent).map(([tabId, entry]) => [tabId, entry.message]),
+    ),
     // The name this caller is actually using, which may be a callsign variant
     // of the one it asked for.
     agent,
@@ -1976,7 +1984,9 @@ async function browserCloseTab(params, agent = DEFAULT_AGENT_NAME) {
 // as trusted events, so this window is what tells the agent's input apart
 // from the user's own (see the user-activity section).
 const agentInputUntil = new Map();
-const AGENT_INPUT_WINDOW_MS = 500;
+// Input.dispatch* resolves only after the page handled the event, so the
+// binding call for an agent event lands well inside this window.
+const AGENT_INPUT_WINDOW_MS = 150;
 
 function markAgentInput(tabId) {
   agentInputUntil.set(tabId, Date.now() + AGENT_INPUT_WINDOW_MS);
@@ -2849,6 +2859,221 @@ async function browserDownloadWait(params, agent = DEFAULT_AGENT_NAME) {
   return { ...publicDownload(record), path: record.filename };
 }
 
+// --- Sharing a tab with the human --------------------------------------------
+// A small listener in each agent-owned tab reports the user's own trusted
+// pointerdown, keydown and wheel events through a CDP binding. Input the agent
+// sends through CDP is trusted too, so events that land inside the agent's own
+// input window (see sendInput) are not counted as the user's.
+//
+// Binding names are random per service-worker start so a page cannot guess and
+// fake them; a page that found one could only make Latch more cautious.
+const BINDING_SUFFIX = crypto.getRandomValues(new Uint32Array(2)).join("");
+const USER_INPUT_BINDING = `__latchUserInput_${BINDING_SUFFIX}`;
+const HANDOFF_BINDING = `__latchHandoffDone_${BINDING_SUFFIX}`;
+const HANDOFF_ELEMENT_ID = "__latch_handoff__";
+const USER_RECENT_MS = 10_000;
+const lastUserInputAt = new Map();
+
+function userActivityListenerSource(binding) {
+  return `(() => {
+    const flag = Symbol.for(${JSON.stringify(binding)});
+    if (window[flag]) return;
+    window[flag] = true;
+    const report = (event) => {
+      if (!event.isTrusted) return;
+      try { window[${JSON.stringify(binding)}](event.type); } catch {}
+    };
+    for (const type of ["pointerdown", "keydown", "wheel"]) {
+      window.addEventListener(type, report, { capture: true, passive: true });
+    }
+  })();`;
+}
+
+async function installUserActivityWatch(tabId) {
+  const source = userActivityListenerSource(USER_INPUT_BINDING);
+  await Promise.allSettled([
+    sendDebuggerCommand(tabId, "Runtime.addBinding", { name: USER_INPUT_BINDING }),
+    sendDebuggerCommand(tabId, "Runtime.addBinding", { name: HANDOFF_BINDING }),
+    sendDebuggerCommand(tabId, "Page.addScriptToEvaluateOnNewDocument", { source }),
+  ]);
+  // The document already loaded never runs the new-document script.
+  await sendDebuggerCommand(tabId, "Runtime.evaluate", { expression: source }).catch(() => {});
+}
+
+function userInputSeen(tabId, at = Date.now()) {
+  // CDP input arrives as trusted events; ignore those inside the agent window.
+  if (agentIsActing(tabId, at)) return;
+  lastUserInputAt.set(tabId, at);
+}
+
+/** What every tab-scoped result says about the human sharing the tab. */
+function userActivityFor(tabId) {
+  const at = lastUserInputAt.get(tabId);
+  if (!at) return { userActiveRecently: false };
+  const elapsed = Date.now() - at;
+  return {
+    userActiveRecently: elapsed < USER_RECENT_MS,
+    secondsSinceUserInput: Math.round(elapsed / 100) / 10,
+  };
+}
+
+// --- Polite mode ---------------------------------------------------------------
+// On by default: an action in a tab the user touched in the last two seconds
+// waits for them to stop, and gives up with USER_ACTIVE rather than fighting
+// them for the mouse.
+const POLITE_DEFAULTS = { politeMode: true, politeQuietMs: 2_000, politeMaxWaitMs: 10_000 };
+let politeSettings = { ...POLITE_DEFAULTS };
+chrome.storage?.local
+  ?.get(Object.keys(POLITE_DEFAULTS))
+  .then((stored) => {
+    politeSettings = { ...POLITE_DEFAULTS, ...stored };
+  })
+  .catch(() => {});
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area !== "local") return;
+  for (const key of Object.keys(POLITE_DEFAULTS)) {
+    if (changes[key]) politeSettings[key] = changes[key].newValue ?? POLITE_DEFAULTS[key];
+  }
+});
+
+// Commands that act on the page. Reads (snapshot, screenshot, console) never wait.
+const POLITE_COMMANDS = new Set([
+  "browser_click", "browser_hover", "browser_drag", "browser_type", "browser_press_key",
+  "browser_upload", "browser_scroll", "browser_navigate", "browser_evaluate", "browser_close_tab",
+]);
+
+async function waitForUserQuiet(tabId) {
+  if (!politeSettings.politeMode) return;
+  const quietMs = politeSettings.politeQuietMs;
+  const deadline = Date.now() + politeSettings.politeMaxWaitMs;
+  for (;;) {
+    const last = lastUserInputAt.get(tabId) ?? 0;
+    const quietFor = Date.now() - last;
+    if (quietFor >= quietMs) return;
+    if (Date.now() + (quietMs - quietFor) > deadline) {
+      throw browserError(
+        "USER_ACTIVE",
+        `The user has been using tab ${tabId} in the last ${quietMs / 1000} s, so Latch did not act ` +
+          `(waited ${politeSettings.politeMaxWaitMs / 1000} s). Wait and retry, or ask the user — ` +
+          "browser_handoff hands them the step.",
+        { secondsSinceUserInput: Math.round(quietFor / 100) / 10 },
+      );
+    }
+    await sleep(Math.min(quietMs - quietFor + 50, 500));
+  }
+}
+
+// --- Handoff ---------------------------------------------------------------------
+// "Please do this step for me" as one round trip: a banner in the tab, the tab
+// brought to the front, and a wait until a condition holds or the user clicks
+// Done. While it runs, this agent's own actions on the tab are refused.
+const handoffs = new Map();
+
+function renderHandoffBanner(elementId, state) {
+  let host = document.getElementById(elementId);
+  if (!host) {
+    host = document.createElement("div");
+    host.id = elementId;
+    host.dataset.latchCursor = "true";
+    host.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:2147483647;";
+    const root = host.attachShadow({ mode: "open" });
+    root.innerHTML = `
+      <style>
+        .bar { display:flex; align-items:center; gap:12px; padding:10px 16px;
+          font:14px/1.4 system-ui,-apple-system,sans-serif; color:#fff;
+          background:rgb(${state.accent}); box-shadow:0 2px 12px rgba(0,0,0,.25); }
+        .msg { flex:1; }
+        .who { font-weight:600; }
+        button { font:inherit; font-weight:600; border:0; border-radius:6px; padding:6px 14px;
+          background:#fff; color:rgb(${state.accent}); cursor:pointer; }
+      </style>
+      <div class="bar"><span class="msg"><span class="who"></span> <span class="text"></span></span><button type="button">Done</button></div>`;
+    root.querySelector("button").addEventListener("click", () => {
+      try {
+        window[state.binding](state.id);
+      } catch {}
+      root.querySelector("button").textContent = "Thanks!";
+    });
+    document.documentElement.append(host);
+  }
+  host.shadowRoot.querySelector(".who").textContent = `${state.agent} needs you:`;
+  host.shadowRoot.querySelector(".text").textContent = state.message;
+  return true;
+}
+
+function removeHandoffBanner(elementId) {
+  document.getElementById(elementId)?.remove();
+  return true;
+}
+
+async function browserHandoff(params, agent = DEFAULT_AGENT_NAME) {
+  const tabId = await resolveAttachedTabId(params.tabId, agent);
+  const message = String(params.message ?? "").trim().slice(0, 300);
+  if (!message) throw browserError("INVALID_TARGET", "Pass a message telling the user what to do.");
+  const until = params.until ?? (params.selector ? "selector" : params.text ? "text" : "manual");
+  if (until === "text" && !params.text) throw browserError("INVALID_TARGET", "until: text needs `text`.");
+  if (until === "selector" && !params.selector) throw browserError("INVALID_TARGET", "until: selector needs `selector`.");
+  if (handoffs.has(tabId)) throw browserError("HANDOFF_IN_PROGRESS", `Tab ${tabId} is already waiting on the user.`);
+  const timeoutMs = clamp(params.timeoutMs, 1_000, 1_800_000, 300_000);
+  const id = `${tabId}:${Date.now()}`;
+  const handoff = { id, agent, message, until, done: false, startedAt: Date.now() };
+  handoffs.set(tabId, handoff);
+  const banner = {
+    id,
+    agent,
+    message,
+    binding: HANDOFF_BINDING,
+    accent: accentRgbForAgent(agent),
+  };
+  recordActivity("handoff", `${agent} handed the tab to you: ${message}`, { tabId });
+  try {
+    if (params.activate !== false) await activateTab(tabId).catch(() => {});
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (handoff.done) break;
+      if (!pendingDialogs.has(tabId)) {
+        // Re-rendered on every pass, so the banner survives navigations.
+        await evaluate(tabId, functionExpression(renderHandoffBanner, HANDOFF_ELEMENT_ID, banner)).catch(() => {});
+        if (until === "text" || until === "selector") {
+          const met = await evaluate(
+            tabId,
+            functionExpression(pageContains, until === "selector" ? params.selector : null, until === "text" ? params.text : null),
+          ).catch(() => false);
+          if (met) {
+            handoff.by = "condition";
+            break;
+          }
+        }
+      }
+      await sleep(500);
+    }
+    if (!handoff.done && !handoff.by) {
+      throw browserError("HANDOFF_TIMEOUT", `The user did not finish “${message}” within ${Math.round(timeoutMs / 1000)} s.`);
+    }
+    const tab = await chrome.tabs.get(tabId);
+    recordActivity("handoff", `The user finished: ${message}`, { tabId });
+    return {
+      tabId,
+      completed: true,
+      by: handoff.by ?? "user",
+      waitedMs: Date.now() - handoff.startedAt,
+      url: tab.url,
+      title: tab.title,
+    };
+  } finally {
+    handoffs.delete(tabId);
+    await evaluate(tabId, functionExpression(removeHandoffBanner, HANDOFF_ELEMENT_ID)).catch(() => {});
+  }
+}
+
+function handoffDoneClicked(tabId, payload) {
+  const handoff = handoffs.get(tabId);
+  if (handoff && payload === handoff.id) {
+    handoff.done = true;
+    handoff.by = "user";
+  }
+}
+
 // The status an agent shows while a command runs, and the one it settles on
 // when the command succeeds. Attaching rests on "connected" and detaching on
 // "idle"; everything else rests on "done".
@@ -2875,6 +3100,7 @@ const COMMAND_STATUSES = {
   browser_dialog: { busy: "working", rest: "done" },
   browser_downloads: { busy: "reading", rest: "done" },
   browser_download_wait: { busy: "waiting", rest: "done" },
+  browser_handoff: { busy: "waiting", rest: "done" },
 };
 
 async function dispatchBrowserCommand(method, params) {
@@ -2909,22 +3135,46 @@ async function dispatchBrowserCommand(method, params) {
     browser_dialog: browserDialog,
     browser_downloads: browserDownloads,
     browser_download_wait: browserDownloadWait,
+    browser_handoff: browserHandoff,
   };
   const command = commands[method];
   if (!command) {
     throw browserError("UNKNOWN_COMMAND", `Unknown browser command: ${method}`);
   }
 
+  const run = async () => {
+    if (POLITE_COMMANDS.has(method) || method === "browser_handoff") {
+      let tabId = null;
+      try {
+        tabId = await resolveAttachedTabId(request.tabId, agent);
+      } catch {
+        // The command itself reports why the tab cannot be used.
+      }
+      if (tabId !== null) {
+        if (handoffs.has(tabId) && method !== "browser_handoff") {
+          throw browserError(
+            "HANDOFF_IN_PROGRESS",
+            `Tab ${tabId} is handed to the user (“${handoffs.get(tabId).message}”). Wait for browser_handoff to return.`,
+          );
+        }
+        if (POLITE_COMMANDS.has(method)) await waitForUserQuiet(tabId);
+      }
+    }
+    const result = await command(request, agent);
+    // Every tab-scoped result says whether the human is sharing the tab.
+    return result && Number.isInteger(result.tabId) ? { ...result, ...userActivityFor(result.tabId) } : result;
+  };
+
   // browser_status and browser_tabs only read extension state, so they are not
   // in the table and leave the tab group title alone.
   const transition = COMMAND_STATUSES[method];
   if (!transition) {
-    return command(request, agent);
+    return run();
   }
 
   setAgentStatus(agent, transition.busy);
   try {
-    const result = await command(request, agent);
+    const result = await run();
     setAgentStatus(agent, transition.rest);
     return result;
   } catch (error) {
@@ -2954,7 +3204,10 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   settleDebuggerEventWaiters(tabId, method, params);
 
-  if (method === "Page.javascriptDialogOpening") {
+  if (method === "Runtime.bindingCalled") {
+    if (params.name === USER_INPUT_BINDING) userInputSeen(tabId);
+    else if (params.name === HANDOFF_BINDING) handoffDoneClicked(tabId, params.payload);
+  } else if (method === "Page.javascriptDialogOpening") {
     dialogOpenedOn(tabId, params);
   } else if (method === "Page.javascriptDialogClosed") {
     pendingDialogs.delete(tabId);
@@ -3131,6 +3384,8 @@ chrome.tabs.onCreated.addListener((tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   pendingDialogs.delete(tabId);
+  lastUserInputAt.delete(tabId);
+  handoffs.delete(tabId);
   agentInputUntil.delete(tabId);
   attachedTabs.delete(tabId);
   attachingTabs.delete(tabId);
