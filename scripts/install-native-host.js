@@ -11,7 +11,7 @@ import { bridgeDirectory, NATIVE_HOST_NAME } from "../server/bridge-path.js";
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nativeHostPath = path.join(projectRoot, "server", "native-host.js");
 const extensionManifestPath = path.join(projectRoot, "extension", "manifest.json");
-const nativeRuntimeFiles = [
+export const nativeRuntimeFiles = [
   "bridge-path.js",
   "native-host.js",
   "native-protocol.js",

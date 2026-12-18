@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Latch",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Let any local coding agent drive your signed-in Chrome. Each agent gets its own named tab group.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx8lyWY+goBgOOj1gEQ2A174RXmOVtsGbMELbuTO4UyePAnGu17cU/1poMrZxlQc5a81ifbsPk9miZrCQXGtL6YOhminWCO2WfTQQexcL3eXaXdkrjRkGtC5fEouUD0lUBNOkN6mAixdh4/nIXOW7E+Dq6TKmbgs2FWkQeZ8Q/+Ut/7Mn74XMVVDk60XciOOrmXr841CEApvvxkAJldjdB9W4NRSvST4qsnwytpCYGDK2kHXtSLtIzcF+8uZPtPI1e6Q1dpoaLYbnbAanXu8uPV3ozgaYudVzBwaQZPORJNaK7DmBxZTeBhJ024EOGFKJ3YXqsTZOOCHHU5YqURWL5wIDAQAB",
   "permissions": [
     "debugger",
+    "downloads",
     "nativeMessaging",
     "storage",
     "tabGroups",

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Latch playground</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; }
+  section { border: 1px solid #ccc; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+  h2 { font-size: 14px; margin: 0 0 6px; }
+  #upload-input { display: none; }
+  #canvas { border: 1px solid #333; background: #f6f6f6; display: block; }
+  #drag-item { width: 80px; padding: 8px; background: #d0e8ff; cursor: grab; display: inline-block; }
+  #drop-zone { width: 160px; height: 50px; border: 2px dashed #888; display: inline-block; margin-left: 20px; vertical-align: middle; }
+  #modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none; }
+  #modal { position: fixed; top: 80px; left: 50%; transform: translateX(-50%); background: #fff; padding: 16px; border-radius: 8px; display: none; }
+  #hover-menu-items { display: none; }
+  #hover-menu:hover #hover-menu-items { display: block; }
+  pre { background: #f0f0f0; max-height: 80px; overflow: auto; margin: 4px 0 0; }
+</style>
+</head>
+<body>
+<h1>Latch playground</h1>
+
+<section>
+  <h2>Upload</h2>
+  <button id="upload-button" type="button" onclick="document.getElementById('upload-input').click()">UPLOAD CHARACTER</button>
+  <input id="upload-input" type="file" multiple>
+  <pre id="upload-log">no files</pre>
+</section>
+
+<section>
+  <h2>Canvas</h2>
+  <canvas id="canvas" width="300" height="120"></canvas>
+  <pre id="canvas-log">no pointer events</pre>
+</section>
+
+<section>
+  <h2>Drag and drop</h2>
+  <div id="drag-item" draggable="true">Drag me</div>
+  <div id="drop-zone">Drop here</div>
+  <pre id="drop-log">nothing dropped</pre>
+</section>
+
+<section>
+  <h2>Dialogs</h2>
+  <button id="alert-button" type="button" onclick="alert('Hello from the playground'); document.getElementById('dialog-log').textContent = 'alert closed'">Alert</button>
+  <button id="confirm-button" type="button" onclick="document.getElementById('dialog-log').textContent = 'confirm: ' + confirm('Proceed?')">Confirm</button>
+  <button id="prompt-button" type="button" onclick="document.getElementById('dialog-log').textContent = 'prompt: ' + prompt('Your name?', 'x')">Prompt</button>
+  <pre id="dialog-log">no dialog yet</pre>
+</section>
+
+<section>
+  <h2>Modal</h2>
+  <button id="open-modal" type="button" onclick="setModal(true)">Open modal</button>
+  <div id="modal-backdrop"></div>
+  <div id="modal" role="dialog" aria-modal="true" aria-label="Rigging">
+    <p>Place the markers, then click Done.</p>
+    <button id="modal-done" type="button" onclick="setModal(false)">Done</button>
+  </div>
+</section>
+
+<section>
+  <h2>Hover menu</h2>
+  <div id="hover-menu">Menu ▾<div id="hover-menu-items"><a href="#item-1">Item one</a></div></div>
+</section>
+
+<section>
+  <h2>Slow job</h2>
+  <button id="start-job" type="button" onclick="startJob()">Start job</button>
+  <span id="job-status">idle</span>
+</section>
+
+<section>
+  <h2>Links</h2>
+  <a id="download-link" href="/download/sample.txt">Download sample.txt</a>
+  <a id="popup-link" href="/fixtures/frame.html" target="_blank">Open in new tab</a>
+  <a id="window-open" href="#" onclick="window.open('/fixtures/frame.html'); return false;">window.open</a>
+</section>
+
+<section>
+  <h2>Text</h2>
+  <input id="name-input" placeholder="Your name">
+  <div id="keys-log">no keys</div>
+</section>
+
+<section>
+  <h2>Same-origin iframe</h2>
+  <iframe id="frame" src="/fixtures/frame.html" width="300" height="80"></iframe>
+</section>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  $("upload-input").addEventListener("change", (event) => {
+    $("upload-log").textContent = [...event.target.files].map((f) => `${f.name} ${f.size}`).join("\n") || "no files";
+  });
+  const canvas = $("canvas");
+  const ctx = canvas.getContext("2d");
+  const events = [];
+  for (const type of ["pointerdown", "pointermove", "pointerup"]) {
+    canvas.addEventListener(type, (event) => {
+      if (type === "pointermove" && event.buttons === 0) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = Math.round(event.clientX - rect.left), y = Math.round(event.clientY - rect.top);
+      events.push(`${type} ${x},${y}`);
+      ctx.fillRect(x - 2, y - 2, 4, 4);
+      $("canvas-log").textContent = events.slice(-6).join("\n") + `\n(${events.length} events)`;
+    });
+  }
+  $("drag-item").addEventListener("dragstart", (event) => event.dataTransfer.setData("text/plain", "drag-item"));
+  $("drop-zone").addEventListener("dragover", (event) => event.preventDefault());
+  $("drop-zone").addEventListener("drop", (event) => {
+    event.preventDefault();
+    $("drop-log").textContent = "dropped " + event.dataTransfer.getData("text/plain");
+  });
+  function setModal(open) {
+    $("modal").style.display = open ? "block" : "none";
+    $("modal-backdrop").style.display = open ? "block" : "none";
+  }
+  function startJob() {
+    $("job-status").textContent = "PLEASE WAIT...";
+    const seconds = Number(new URLSearchParams(location.search).get("job") || 3);
+    setTimeout(() => { $("job-status").textContent = "Job done"; }, seconds * 1000);
+  }
+  document.addEventListener("keydown", (event) => {
+    const combo = [event.ctrlKey && "Ctrl", event.metaKey && "Meta", event.altKey && "Alt", event.shiftKey && "Shift", event.key].filter(Boolean).join("+");
+    $("keys-log").textContent = combo;
+  });
+</script>
+</body>
+</html>

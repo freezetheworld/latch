@@ -1,0 +1,533 @@
+import process from "node:process";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { resolveAgentName, resolveSessionId } from "./agent-identity.js";
+import { bridgeTimeoutFor, callBridge as callBridgeSocket, isBridgeUnavailable } from "./bridge-client.js";
+import { diagnose, packageVersion, repoExtensionInfo, summarizeProblems } from "./doctor.js";
+import { validateUploadPaths } from "./upload-paths.js";
+
+const VERSION = packageVersion() ?? "0.0.0";
+
+const server = new McpServer({
+  name: "latch",
+  version: VERSION,
+});
+
+const PROGRESS_INTERVAL_MS = 10_000;
+
+/**
+ * Sends one command over the bridge. Long commands (a 3-minute wait_for) send
+ * MCP progress notifications when the client asked for them, so a client that
+ * resets its request timeout on progress does not give up first.
+ */
+async function callBridge(method, params = {}, extra) {
+  const progressToken = extra?._meta?.progressToken;
+  let ticker = null;
+  if (progressToken !== undefined && extra?.sendNotification) {
+    let progress = 0;
+    ticker = setInterval(() => {
+      progress += 1;
+      extra
+        .sendNotification({
+          method: "notifications/progress",
+          params: { progressToken, progress, message: `${method} still running` },
+        })
+        .catch(() => {});
+    }, PROGRESS_INTERVAL_MS);
+  }
+  try {
+    return await callBridgeSocket(method, params, { timeoutMs: bridgeTimeoutFor(method, params) });
+  } catch (error) {
+    if (isBridgeUnavailable(error)) {
+      // Say *why* the bridge is down, not just that it is.
+      const report = await diagnose({ probeBridge: false }).catch(() => null);
+      const unavailable = new Error(
+        "The Chrome bridge is not connected." + (report ? ` ${summarizeProblems(report)}` : ""),
+      );
+      unavailable.code = report?.problems?.[0]?.code ?? "BRIDGE_UNAVAILABLE";
+      throw unavailable;
+    }
+    throw error;
+  } finally {
+    if (ticker) clearInterval(ticker);
+  }
+}
+
+function jsonToolResult(result) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+  };
+}
+
+function errorToolResult(error) {
+  // Compact by design: one message, a code to branch on, and only the details
+  // the extension chose to send (a full CDP exception only with verbose: true).
+  const body = { error: error?.message ?? String(error) };
+  if (error?.code) body.code = error.code;
+  if (error?.details && typeof error.details === "object") Object.assign(body, error.details);
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(body, null, 2) }],
+  };
+}
+
+// Identifies this MCP server process to the extension. Two agents that ask for
+// the same name are told apart by this, and the second one is given a variant.
+const SESSION_ID = resolveSessionId();
+
+const optionalAgent = z
+  .string()
+  .optional()
+  .describe(
+    "Name of the agent making this call. It becomes the title of the Chrome tab group " +
+      "holding this agent's tabs, so several agents can share one Chrome profile. " +
+      "Defaults to $LATCH_AGENT, then to an auto-detected name. If another live " +
+      "session already holds that name, this one is given a callsign variant of " +
+      "it instead; browser_status reports the name actually in use. You work only " +
+      "inside your own tab group: tabs in another group are not yours to use.",
+  );
+
+/**
+ * Every tool takes an optional `agent`. It is resolved here rather than in each
+ * tool so a caller that omits it still gets a sensible, stable group name.
+ */
+function registerBrowserTool(name, definition, method = name) {
+  const { prepare, ...toolDefinition } = definition;
+  const definitionWithAgent = {
+    ...toolDefinition,
+    inputSchema: { ...(definition.inputSchema ?? {}), agent: optionalAgent },
+  };
+  server.registerTool(name, definitionWithAgent, async (params, extra) => {
+    try {
+      const { agent, ...rest } = params ?? {};
+      // `prepare` runs on this machine before anything reaches Chrome, e.g. to
+      // validate upload paths.
+      const prepared = prepare ? await prepare(rest) : rest;
+      return jsonToolResult(
+        await callBridge(method, { ...prepared, agent: resolveAgentName(agent), session: SESSION_ID }, extra),
+      );
+    } catch (error) {
+      return errorToolResult(error);
+    }
+  });
+}
+
+const optionalTabId = z
+  .number()
+  .int()
+  .positive()
+  .optional()
+  .describe(
+    "Chrome tab ID, which must be a tab in your own tab group. Omit to use the active " +
+      "attached tab in your group. A tab in another agent's group, or in none, fails with " +
+      "TAB_NOT_IN_YOUR_GROUP; open your own tab with browser_open instead of retrying.",
+  );
+const optionalTarget = {
+  ref: z.string().optional().describe("Element reference from browser_snapshot, such as e12."),
+  selector: z.string().optional().describe("CSS selector, including inside open shadow roots. Prefer a snapshot ref when available."),
+};
+
+server.registerTool(
+  "browser_status",
+  {
+    title: "Browser connection status",
+    description:
+      "Check that Latch works before browser work, or after any connection error. Reports whether " +
+      "the extension is connected, the name you actually hold, your attached tabs, and — when " +
+      "something is wrong — a `problems` list that tells apart Chrome being closed, the extension " +
+      "being disabled or outdated (needs a reload), and the native host not being registered, each " +
+      "with a fix to relay to the user. Never fails just because Chrome is unreachable.",
+    inputSchema: { agent: optionalAgent },
+  },
+  async (params, extra) => {
+    const agent = resolveAgentName(params?.agent);
+    let status = null;
+    try {
+      status = await callBridgeSocket("browser_status", { agent, session: SESSION_ID }, { timeoutMs: 10_000 });
+    } catch (error) {
+      if (!isBridgeUnavailable(error) && error?.code !== "BRIDGE_TIMEOUT") return errorToolResult(error);
+    }
+    const report = await diagnose({ probeBridge: false, status: status ?? undefined });
+    const repo = repoExtensionInfo();
+    return jsonToolResult({
+      ...(status ?? { connected: false, agent }),
+      server: { version: VERSION, extensionBuild: repo.build },
+      socketPath: report.socketPath,
+      nativeHostManifests: report.nativeHost.manifests.map((entry) => entry.path),
+      profiles: report.profiles.map(({ browser, name, path: dir, enabled }) => ({ browser, name, path: dir, enabled })),
+      ok: Boolean(status) && report.ok,
+      problems: report.problems,
+    });
+  },
+);
+
+registerBrowserTool("browser_tabs", {
+  title: "List Chrome tabs",
+  description: "List open Chrome tabs, including which agent each attached tab belongs to.",
+  inputSchema: {},
+});
+
+registerBrowserTool("browser_attach", {
+  title: "Attach a Chrome tab",
+  description:
+    "Attach this agent to a normal web tab, moving it into this agent's tab group so it can be " +
+    "inspected and controlled. Attaching a tab another live agent is driving is refused; prefer " +
+    "browser_open, which opens inside your group without touching anyone else's tabs.",
+  inputSchema: { tabId: optionalTabId },
+});
+
+registerBrowserTool("browser_detach", {
+  title: "Detach a Chrome tab",
+  description: "Stop controlling a Chrome tab. Only tabs in this agent's own group can be detached.",
+  inputSchema: { tabId: optionalTabId },
+});
+
+registerBrowserTool("browser_snapshot", {
+  title: "Read page state",
+  description:
+    "Read the current URL, title, visible text, and visible interactive elements, including " +
+    "content inside open shadow roots. " +
+    "Interactive elements receive refs that can be passed to click and type tools.",
+  inputSchema: {
+    tabId: optionalTabId,
+    maxElements: z.number().int().min(1).max(500).default(200),
+  },
+});
+
+registerBrowserTool("browser_scroll", {
+  title: "Scroll",
+  description:
+    "Scroll the page, a scrollable container, or an element into view. If the window itself " +
+    "does not scroll, the largest scrollable container on screen is used, so this works on " +
+    "apps whose content lives in an inner pane. Returns how far it moved, how much is left, " +
+    "and whether the end has been reached, so a feed can be walked until `atBottom` is true. " +
+    "Pass a `ref` from browser_snapshot's `scrollers` to scroll one specific container.",
+  inputSchema: {
+    to: z
+      .enum(["down", "up", "top", "bottom", "left", "right"])
+      .optional()
+      .describe("Where to scroll. Defaults to down by one screenful."),
+    amount: z
+      .number()
+      .optional()
+      .describe("Pixels to scroll for down/up/left/right. Defaults to one screenful with overlap."),
+    ref: z.string().optional().describe("Element ref from browser_snapshot. A scrollable container is scrolled itself; anything else is brought into view."),
+    selector: z.string().optional().describe("CSS selector, used the same way as ref."),
+    tabId: z.number().optional().describe("Chrome tab ID. Defaults to the active attached tab."),
+  },
+}, "browser_scroll");
+
+registerBrowserTool("browser_navigate", {
+  title: "Navigate an attached tab",
+  description: "Navigate an attached tab to any normal HTTP, HTTPS, or file URL.",
+  inputSchema: {
+    url: z.string().url(),
+    tabId: optionalTabId,
+    timeoutMs: z.number().int().min(500).max(60_000).default(20_000),
+  },
+});
+
+const pointerFields = {
+  x: z.number().optional().describe("Viewport X in CSS pixels. Use x/y only for canvases, WebGL, maps, and other surfaces with no element to target; prefer ref or selector everywhere else."),
+  y: z.number().optional().describe("Viewport Y in CSS pixels."),
+  offsetX: z.number().optional().describe("With ref or selector: X offset from the element's top-left corner, to hit a point inside it (for example on a canvas)."),
+  offsetY: z.number().optional().describe("With ref or selector: Y offset from the element's top-left corner."),
+};
+const modifiersField = z
+  .array(z.enum(["Ctrl", "Control", "Shift", "Alt", "Meta", "Cmd"]))
+  .optional()
+  .describe("Modifier keys held during the action.");
+const pointTarget = z
+  .object({ ...optionalTarget, ...pointerFields })
+  .describe("A point: { ref } or { selector } (optionally with offsetX/offsetY), or { x, y } in viewport CSS pixels.");
+
+registerBrowserTool("browser_click", {
+  title: "Click a page element or point",
+  description:
+    "Click with a trusted Chrome input event. Target an element by snapshot ref or CSS selector; " +
+    "use { x, y } (viewport CSS pixels) only for canvases, WebGL, maps and other surfaces with no " +
+    "element to target, or { ref, offsetX, offsetY } for a point inside an element. Supports right " +
+    "and middle buttons, double-click (clickCount: 2), and modifiers. The result's `hit` is the element " +
+    "actually under the point, so check it hit what you meant. A tab the click opens is adopted into " +
+    "your group and returned as `openedTabId` (pass tabId explicitly afterwards, since a foreground popup " +
+    "becomes your active tab); a JavaScript dialog it opens is returned as `dialog`.",
+  inputSchema: {
+    ...optionalTarget,
+    ...pointerFields,
+    button: z.enum(["left", "right", "middle"]).default("left"),
+    clickCount: z.number().int().min(1).max(3).default(1).describe("2 for a double-click."),
+    modifiers: modifiersField,
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_hover", {
+  title: "Hover over an element or point",
+  description:
+    "Move the mouse over an element or point without clicking, for menus and tooltips that open on " +
+    "hover. Same targets as browser_click. Returns the element under the point.",
+  inputSchema: {
+    ...optionalTarget,
+    ...pointerFields,
+    holdMs: z.number().int().min(0).max(5_000).default(150).describe("How long to rest there before returning."),
+    modifiers: modifiersField,
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_drag", {
+  title: "Drag from one point to another",
+  description:
+    "Press, move, and release the mouse along an interpolated path, so apps that track movement see a " +
+    "real drag: sliders, canvas editors, marker placement, maps, sortable lists. `from` and `to` are " +
+    "each { ref }, { selector }, or { x, y }. When the page starts an HTML5 drag-and-drop, it is " +
+    "dropped on `to` with real drag events; the result's `mode` says which happened.",
+  inputSchema: {
+    from: pointTarget,
+    to: pointTarget,
+    steps: z.number().int().min(1).max(100).default(12).describe("Intermediate mouse moves."),
+    holdMs: z.number().int().min(0).max(5_000).default(80).describe("Pause after pressing, before moving."),
+    modifiers: modifiersField,
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_type", {
+  title: "Type into a page element",
+  description:
+    "Focus an input by snapshot ref or selector, optionally clear it, and type text. The default " +
+    "inserts the text in one step (fast; right for long text, rich editors, and IME). Pass delayMs to " +
+    "type key by key for sites that react to each keystroke (search-as-you-type, OTP fields), and " +
+    "submit: true to press Enter afterwards.",
+  inputSchema: {
+    ...optionalTarget,
+    text: z.string(),
+    clear: z.boolean().default(true),
+    delayMs: z.number().int().min(0).max(1_000).optional().describe("Delay between keystrokes; implies mode: keys."),
+    mode: z.enum(["insert", "keys"]).optional().describe("insert: one Input.insertText. keys: real key events per character."),
+    submit: z.boolean().default(false).describe("Press Enter after typing."),
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_press_key", {
+  title: "Press a key or key combination",
+  description:
+    "Press a key or combination: Enter, Escape, Tab, ArrowDown, PageDown, F5, a single character, or " +
+    "combos such as Ctrl+A, Shift+Tab, Meta+Enter, Ctrl+Shift+K. Editing shortcuts (select all, copy, " +
+    "paste, undo) work. Use repeat to press it several times.",
+  inputSchema: {
+    key: z.string().min(1).max(64),
+    repeat: z.number().int().min(1).max(100).default(1),
+    delayMs: z.number().int().min(0).max(2_000).optional().describe("Pause between repeats."),
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_upload", {
+  title: "Upload files to a file input",
+  description:
+    "Put local files into an <input type=file>. Use this for every upload; never fetch local files " +
+    "from page JavaScript (Content Security Policy blocks it) and never try to drive the native file " +
+    "picker. The input may be hidden behind a styled button: target the input, its label, or a wrapper " +
+    "by ref/selector, or pass nothing when the page has a single file input. If the input is created " +
+    "only when a button is clicked, pass that button as clickRef/clickSelector instead: Latch clicks " +
+    "it and answers the file chooser it opens. Paths must be absolute files (never folders); files " +
+    "holding secrets (~/.ssh, .env, keychains, browser profiles) are refused unless the user asked for " +
+    "that exact file. Upload only when the user asked for it.",
+  inputSchema: {
+    paths: z.array(z.string()).min(1).max(20).describe("Absolute paths of the files to upload."),
+    ...optionalTarget,
+    clickRef: z.string().optional().describe("Ref of a button that opens a file chooser when clicked."),
+    clickSelector: z.string().optional().describe("Selector of a button that opens a file chooser when clicked."),
+    allowSensitive: z.boolean().default(false).describe("Allow a file in a secrets location. Only when the user asked for that exact file."),
+    dispatchEvents: z.boolean().default(false).describe("Also fire input and change events, for pages that did not notice the files."),
+    tabId: optionalTabId,
+  },
+  prepare: ({ paths, allowSensitive, ...rest }) => ({
+    ...rest,
+    files: validateUploadPaths(paths, { allowSensitive }),
+  }),
+});
+
+registerBrowserTool("browser_dialog", {
+  title: "Answer a JavaScript dialog",
+  description:
+    "Accept or dismiss an alert, confirm, prompt, or “Leave site?” dialog. While one is open the page " +
+    "is frozen and other tools fail with DIALOG_OPEN. Omit accept to only read the open dialog. Pass " +
+    "promptText to answer a prompt.",
+  inputSchema: {
+    accept: z.boolean().optional().describe("true to accept (OK), false to dismiss (Cancel). Omit to read the dialog."),
+    promptText: z.string().optional(),
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_downloads", {
+  title: "List downloads",
+  description:
+    "List recent downloads started in your own tabs (never the user's other downloads), with filename, " +
+    "state, and size. Pass folder to save your future downloads in a subfolder of Downloads. To wait " +
+    "for a download to finish, use browser_download_wait.",
+  inputSchema: {
+    folder: z.string().optional().describe("Subfolder of the Downloads directory for this agent's downloads; empty string resets."),
+    limit: z.number().int().min(1).max(50).default(20),
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_download_wait", {
+  title: "Wait for a download to finish",
+  description:
+    "Wait for your next download to complete and return its final path. Call it after the click that " +
+    "starts a download; a download that already finished is not missed.",
+  inputSchema: {
+    timeoutMs: z.number().int().min(100).max(600_000).default(60_000),
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_wait_for", {
+  title: "Wait for page content",
+  description: "Wait until a CSS selector is visible or specific text appears on the page.",
+  inputSchema: {
+    selector: z.string().optional(),
+    text: z.string().optional(),
+    timeoutMs: z
+      .number()
+      .int()
+      .min(100)
+      .max(180_000)
+      .default(10_000)
+      .describe("How long to wait. Up to 180000 (3 minutes) for slow server jobs such as rendering, rigging, or uploads."),
+    tabId: optionalTabId,
+  },
+});
+
+server.registerTool(
+  "browser_screenshot",
+  {
+    title: "Capture a page screenshot",
+    description:
+      "Capture the visible viewport or the full page. The result gives devicePixelRatio and scale " +
+      "(screenshot pixels per CSS pixel): divide a point you see in the image by scale to get the " +
+      "{ x, y } that browser_click, browser_hover, and browser_drag take.",
+    inputSchema: {
+      tabId: optionalTabId,
+      fullPage: z.boolean().default(false),
+      agent: optionalAgent,
+    },
+  },
+  async (params, extra) => {
+    try {
+      // Registered directly rather than through registerBrowserTool because it
+      // returns image content, so the agent is resolved here too.
+      const { agent, ...rest } = params ?? {};
+      const result = await callBridge(
+        "browser_screenshot",
+        { ...rest, agent: resolveAgentName(agent), session: SESSION_ID },
+        extra,
+      );
+      return {
+        content: [
+          { type: "image", data: result.data, mimeType: result.mimeType ?? "image/png" },
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                tabId: result.tabId,
+                url: result.url,
+                fullPage: result.fullPage,
+                viewport: result.viewport,
+                devicePixelRatio: result.devicePixelRatio,
+                scale: result.scale,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    } catch (error) {
+      return errorToolResult(error);
+    }
+  },
+);
+
+registerBrowserTool("browser_console", {
+  title: "Read browser console",
+  description: "Read captured console messages and JavaScript errors from an attached tab.",
+  inputSchema: {
+    tabId: optionalTabId,
+    clear: z.boolean().default(false),
+  },
+});
+
+registerBrowserTool("browser_network", {
+  title: "Read browser network activity",
+  description: "Read recent request URLs, methods, response statuses, MIME types, and failures.",
+  inputSchema: {
+    tabId: optionalTabId,
+    clear: z.boolean().default(false),
+  },
+});
+
+registerBrowserTool("browser_evaluate", {
+  title: "Evaluate JavaScript",
+  description:
+    "Evaluate JavaScript in an explicitly attached tab. Use only when DOM snapshot actions are insufficient.",
+  inputSchema: {
+    expression: z.string().min(1),
+    verbose: z
+      .boolean()
+      .default(false)
+      .describe("On a JavaScript error, include the full CDP exception details. Off by default: errors come back as { error, line, column }."),
+    tabId: optionalTabId,
+  },
+});
+
+registerBrowserTool("browser_open", {
+  title: "Open or reuse a Chrome tab",
+  description:
+    "Open a URL inside this agent's own tab group, reusing a tab this agent already owns on that " +
+    "URL or that site before creating one. Tabs belonging to the user or to another agent are " +
+    "never reused, so this is always safe to call. " +
+    "Use this instead of browser_new_tab unless the user explicitly asks for a separate tab.",
+  inputSchema: {
+    url: z.string().url(),
+    reuseExisting: z.boolean().default(true),
+    reuseSiteTab: z.boolean().default(true),
+    attach: z.boolean().default(true),
+    active: z
+      .boolean()
+      .default(false)
+      .describe("Bring the tab to the foreground. Keep false unless the user explicitly asks to see it."),
+    timeoutMs: z.number().int().min(500).max(60_000).default(20_000),
+  },
+});
+
+registerBrowserTool("browser_new_tab", {
+  title: "Open a Chrome tab",
+  description:
+    "Always open a separate tab and attach it to this agent's own tab group by default. " +
+    "Prefer browser_open unless the user explicitly needs another tab.",
+  inputSchema: {
+    url: z.string().url().default("https://example.com"),
+    attach: z.boolean().default(true),
+    active: z
+      .boolean()
+      .default(false)
+      .describe("Bring the new tab to the foreground. Keep false for normal background work."),
+    timeoutMs: z.number().int().min(500).max(60_000).default(20_000),
+  },
+});
+
+registerBrowserTool("browser_close_tab", {
+  title: "Close an attached tab",
+  description: "Close a tab currently attached to this agent.",
+  inputSchema: { tabId: optionalTabId },
+});
+
+const transport = new StdioServerTransport();
+await server.connect(transport);

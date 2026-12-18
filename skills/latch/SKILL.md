@@ -68,17 +68,49 @@ What the lock means in practice:
 - `browser_attach` is for bringing a tab of the user's into your group. It is refused for a tab
   another live agent is driving.
 
+## When Latch itself fails
+
+If a browser tool fails with a connection error, call `browser_status`. It answers even when Chrome
+is unreachable and returns `problems`, each with a `code` and a `fix` to relay to the user:
+`CHROME_NOT_RUNNING`, `EXTENSION_DISABLED`, `EXTENSION_OUTDATED` (the user must reload Latch in
+`chrome://extensions`), `NATIVE_HOST_NOT_REGISTERED`, `DEPENDENCIES_MISSING`. Do not retry the same
+call in a loop; tell the user the fix.
+
+Errors come back as JSON: `{ "error": "...", "code": "..." }`. A failed `browser_evaluate` gives
+`{ error, line, column }`; pass `verbose: true` only if you need the full exception.
+
 ## Page actions
 
 - Use `browser_snapshot` before interacting and prefer its element refs for clicks and typing.
 - Snapshots and element refs cross open shadow roots, so keep using them when an app opens a modal
   or editor inside Shadow DOM; no site-specific JavaScript workaround should be needed.
-- Use `browser_wait_for` after actions that load or update UI.
+- Use `browser_wait_for` after actions that load or update UI. For slow server jobs (rendering,
+  rigging, uploads) pass a long `timeoutMs`, up to 180000, instead of polling in a loop.
 - `elements` only ever describes what is on screen. Check `scroll` in the snapshot before concluding
   a page has no more content, and `textTruncated` before concluding you have read all of it.
 - Use `browser_evaluate` only when snapshot-based actions are insufficient.
 - The on-page cursor, labelled with your agent name, is the visible indication that you are acting. Do not hide or remove it during work.
 - Do not inspect cookies, passwords, local storage, or session stores.
+
+## Pointer, keyboard, files, dialogs, downloads
+
+- **Uploads:** use `browser_upload` with absolute `paths` for every `<input type=file>`. Never fetch
+  local files from page JavaScript and never try to open the native file picker. With no target it
+  uses the page's only file input (it may be hidden). If the input only appears after clicking an
+  “Upload” button, pass that button as `clickRef`. Upload only files the user asked you to upload.
+- **Coordinates:** use `{ x, y }` (viewport CSS pixels) only for canvases, WebGL, maps and similar
+  surfaces with no element to target. Convert from a screenshot by dividing by its `scale`. Check
+  the returned `hit` to confirm you hit what you meant.
+- **Drags:** `browser_drag` with `from`/`to` for sliders, markers, sortable lists, and drag-and-drop.
+- **Keys:** `browser_press_key` takes combos (`Ctrl+A`, `Shift+Tab`, `Meta+Enter`) and `repeat`.
+  `browser_type` inserts text in one step; pass `delayMs` for fields that react per keystroke and
+  `submit: true` to press Enter.
+- **Dialogs:** a click or key press that opens an alert/confirm/prompt returns `dialog`. Until it is
+  answered every other command fails with `DIALOG_OPEN`. Answer with `browser_dialog`.
+- **New tabs:** a click that opens a tab returns `openedTabId`; it is already in your group. Pass
+  `tabId` explicitly from then on.
+- **Downloads:** after the click that starts one, call `browser_download_wait`; it returns the final
+  `path`.
 
 ## Scrolling
 

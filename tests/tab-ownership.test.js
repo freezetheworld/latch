@@ -107,6 +107,12 @@ function loadBackground() {
       },
     },
     storage: { session: { async get() { return {}; }, async set() {} } },
+    downloads: {
+      onCreated: listener(),
+      onChanged: listener(),
+      onDeterminingFilename: listener(),
+      search: async () => [],
+    },
   };
 
   const context = vm.createContext({ chrome, console, setTimeout, clearTimeout, Date, URL });
@@ -120,6 +126,9 @@ function loadBackground() {
     "ownerOfTab",
     "reconcileTabGroup",
     "browserOpen",
+    "dispatchBrowserCommand",
+    "downloadStartedIn",
+    "attributeDownload",
     "functionExpression",
     "tabAgents",
     "attachedTabs",
@@ -410,4 +419,55 @@ test("the group outranks a stale cached owner, with no event needed", async () =
 
   assert.equal(await latch.ownerOfTab(tabA), b);
   await assert.rejects(() => latch.resolveAttachedTabId(tabA, a), /is in the/);
+});
+
+// Every tool added for pointer input, keyboard, uploads, dialogs, and downloads
+// goes through the same group lock: another agent's tab and a user tab that is
+// not attached are both out of reach.
+test("new tools cannot touch another agent's tab or a user tab", async () => {
+  const latch = loadBackground();
+  const tabId = latch.addTab({ url: "https://owner.example/" });
+  const userTab = latch.addTab({ url: "https://mine.example/" });
+  const owner = latch.claimAgentName("Owner Agent", "session-owner");
+  await latch.attachTab(tabId, owner);
+
+  const calls = {
+    browser_click: { x: 10, y: 10 },
+    browser_hover: { selector: "body" },
+    browser_drag: { from: { x: 1, y: 1 }, to: { x: 5, y: 5 } },
+    browser_press_key: { key: "Ctrl+A" },
+    browser_type: { selector: "input", text: "hi", delayMs: 10 },
+    browser_upload: { files: [{ path: "/tmp/a.txt", name: "a.txt", size: 1 }] },
+    browser_dialog: { accept: true },
+    browser_downloads: {},
+    browser_download_wait: { timeoutMs: 100 },
+  };
+  for (const [method, params] of Object.entries(calls)) {
+    await assert.rejects(
+      () => latch.dispatchBrowserCommand(method, { ...params, tabId, agent: "Intruder", session: "session-intruder" }),
+      (error) => error.code === "TAB_NOT_IN_YOUR_GROUP",
+      `${method} reached another agent's tab`,
+    );
+    await assert.rejects(
+      () => latch.dispatchBrowserCommand(method, { ...params, tabId: userTab, agent: "Intruder", session: "session-intruder" }),
+      (error) => error.code === "TAB_NOT_ATTACHED",
+      `${method} reached a user tab`,
+    );
+  }
+});
+
+test("downloads are only visible to the agent whose tab started them", async () => {
+  const latch = loadBackground();
+  const tabId = latch.addTab({ url: "https://owner.example/" });
+  const owner = latch.claimAgentName("Owner Agent", "session-owner");
+  await latch.attachTab(tabId, owner);
+  latch.downloadStartedIn(tabId, { url: "https://owner.example/file.fbx", suggestedFilename: "file.fbx" });
+  latch.attributeDownload({ id: 7, url: "https://owner.example/file.fbx", state: "in_progress" });
+  // A download the user started in a tab Latch does not control is never attributed.
+  assert.equal(latch.attributeDownload({ id: 8, url: "https://bank.example/statement.pdf" }), null);
+
+  const mine = await latch.dispatchBrowserCommand("browser_downloads", { agent: "Owner Agent", session: "session-owner" });
+  assert.deepEqual([...mine.downloads.map((d) => d.id)], [7]);
+  const theirs = await latch.dispatchBrowserCommand("browser_downloads", { agent: "Intruder", session: "session-intruder" });
+  assert.equal(theirs.downloads.length, 0);
 });

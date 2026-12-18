@@ -45,3 +45,22 @@ for (const file of files.filter((candidate) => path.extname(candidate) === ".jso
 if (!process.exitCode) {
   process.stdout.write("Syntax and JSON checks passed.\n");
 }
+
+// Install state. A missing dependency breaks the MCP server, so it fails the
+// check; the browser-side install is reported as a warning, because this check
+// also runs on machines (CI, a fresh clone) where Chrome is not set up.
+const { diagnose } = await import("../server/doctor.js");
+const report = await diagnose({ root: projectRoot, probeBridge: false });
+if (report.dependenciesMissing.length) {
+  process.stderr.write(`Latch: dependencies missing — run "npm ci" in ${projectRoot} (missing: ${report.dependenciesMissing.join(", ")})\n`);
+  process.exitCode = 1;
+}
+const installWarnings = report.problems.filter((entry) =>
+  ["NATIVE_HOST_NOT_REGISTERED", "NATIVE_HOST_STALE", "EXTENSION_NOT_INSTALLED", "EXTENSION_DISABLED"].includes(entry.code),
+);
+for (const entry of installWarnings) {
+  process.stdout.write(`warning ${entry.code}: ${entry.message} Fix: ${entry.fix}\n`);
+}
+if (!installWarnings.length && !report.dependenciesMissing.length) {
+  process.stdout.write("Dependencies installed; native host registered.\n");
+}

@@ -564,6 +564,7 @@ async function removeFromAgentGroup(tabId) {
 
 async function clearTabOwnership(tabId, reason) {
   const wasAttached = attachedTabs.delete(tabId);
+  pendingDialogs.delete(tabId);
   cursorPositions.delete(tabId);
   consoleMessages.delete(tabId);
   networkEntries.delete(tabId);
@@ -663,7 +664,12 @@ async function resolveAttachedTabId(requestedTabId, agent = null) {
   );
 }
 
+// While a JavaScript dialog is open these hang until it is answered, so they
+// fail fast with DIALOG_OPEN instead.
+const BLOCKED_BY_DIALOG = /^(Runtime\.(evaluate|callFunctionOn)|Input\.|DOM\.)/;
+
 async function sendDebuggerCommand(tabId, method, params = {}) {
+  if (pendingDialogs.has(tabId) && BLOCKED_BY_DIALOG.test(method)) throw dialogOpenError(tabId);
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }
 
@@ -776,16 +782,46 @@ async function detachTab(requestedTabId, reason = "Detached by user", agent = nu
   return { tabId, attached: false };
 }
 
-async function evaluate(tabId, expression, { awaitPromise = false } = {}) {
-  const response = await sendDebuggerCommand(tabId, "Runtime.evaluate", {
-    expression,
-    awaitPromise,
-    returnByValue: true,
-    userGesture: true,
-  });
+/**
+ * One line for a thrown JavaScript value: "TypeError: Failed to fetch", not the
+ * ~40-line CDP exception object. The description's first line is the message;
+ * the rest is a stack the caller rarely needs.
+ */
+function summarizeException(details) {
+  const exception = details?.exception;
+  const description =
+    exception?.description ??
+    (exception?.value !== undefined ? `Uncaught ${JSON.stringify(exception.value)}` : null) ??
+    details?.text ??
+    "JavaScript error";
+  return String(description).split("\n")[0].trim();
+}
+
+async function evaluate(tabId, expression, { awaitPromise = false, verbose = false, pageCode = false } = {}) {
+  const response = await raceDialog(
+    tabId,
+    sendDebuggerCommand(tabId, "Runtime.evaluate", {
+      expression,
+      awaitPromise,
+      returnByValue: true,
+      userGesture: true,
+    }),
+  );
+  if (response.dialogOpened) throw dialogOpenError(tabId);
   if (response.exceptionDetails) {
-    const message = response.exceptionDetails.exception?.description ?? response.exceptionDetails.text;
-    throw browserError("JAVASCRIPT_ERROR", message, response.exceptionDetails);
+    const details = response.exceptionDetails;
+    const message = summarizeException(details);
+    // Latch's own page helpers throw plain messages ("Element not found: ...")
+    // whose line numbers point into generated code, so only an agent's own
+    // expression gets a position. The full CDP object only on request.
+    const position = pageCode
+      ? { line: (details.lineNumber ?? 0) + 1, column: (details.columnNumber ?? 0) + 1 }
+      : {};
+    throw browserError(
+      "JAVASCRIPT_ERROR",
+      pageCode ? message : message.replace(/^(Uncaught )?Error: /, ""),
+      verbose ? { ...position, exceptionDetails: details } : pageCode ? position : undefined,
+    );
   }
   return response.result?.value;
 }
@@ -1300,6 +1336,14 @@ function snapshotPage(maxElements, refAttribute) {
 
 async function browserSnapshot(params, agent = DEFAULT_AGENT_NAME) {
   const tabId = await resolveAttachedTabId(params.tabId, agent);
+  if (pendingDialogs.has(tabId)) {
+    // The page is frozen behind the dialog; say so instead of hanging.
+    return {
+      tabId,
+      dialog: pendingDialogs.get(tabId),
+      note: "A JavaScript dialog is open and blocks the page. Answer it with browser_dialog.",
+    };
+  }
   const maxElements = Math.min(Math.max(params.maxElements ?? 200, 1), 500);
   const snapshot = await evaluate(tabId, functionExpression(snapshotPage, maxElements, REF_ATTRIBUTE));
   recordActivity(
@@ -1422,63 +1466,6 @@ function scrollPage(request, refAttribute) {
   };
 }
 
-function locateElement(target, refAttribute) {
-  const selector = target.ref ? `[${refAttribute}="${CSS.escape(target.ref)}"]` : target.selector;
-  if (!selector) {
-    throw new Error("Provide an element ref from browser_snapshot or a CSS selector.");
-  }
-  const element = querySelectorDeep(selector);
-  if (!element) {
-    throw new Error(`Element not found: ${selector}`);
-  }
-  element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-  const rect = element.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) {
-    throw new Error(`Element is not visible: ${selector}`);
-  }
-  return {
-    x: rect.left + rect.width / 2,
-    y: rect.top + rect.height / 2,
-    tag: element.tagName.toLowerCase(),
-  };
-}
-
-async function browserClick(params, agent = DEFAULT_AGENT_NAME) {
-  const tabId = await resolveAttachedTabId(params.tabId, agent);
-  const point = await evaluate(
-    tabId,
-    functionExpression(locateElement, { ref: params.ref, selector: params.selector }, REF_ATTRIBUTE),
-  );
-  await showLatchCursor(tabId, { x: point.x, y: point.y, agent, status: "working", waitMs: 280, durationMs: 1_150 });
-  await showLatchCursor(tabId, {
-    x: point.x,
-    y: point.y,
-    agent,
-    label: `${agent} · Click`,
-    status: "click",
-    pulse: true,
-    durationMs: 1_150,
-  });
-  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", {
-    type: "mousePressed",
-    x: point.x,
-    y: point.y,
-    button: "left",
-    buttons: 1,
-    clickCount: 1,
-  });
-  await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", {
-    type: "mouseReleased",
-    x: point.x,
-    y: point.y,
-    button: "left",
-    buttons: 0,
-    clickCount: 1,
-  });
-  recordActivity("action", `Clicked ${params.ref ?? params.selector}`, { tabId });
-  return { tabId, clicked: params.ref ?? params.selector, point };
-}
-
 /**
  * Scrolls the page, a named container, or an element into view.
  *
@@ -1595,34 +1582,6 @@ function focusElement(target, refAttribute, clear) {
   };
 }
 
-async function browserType(params, agent = DEFAULT_AGENT_NAME) {
-  const tabId = await resolveAttachedTabId(params.tabId, agent);
-  const target = await evaluate(
-    tabId,
-    functionExpression(
-      focusElement,
-      { ref: params.ref, selector: params.selector },
-      REF_ATTRIBUTE,
-      params.clear !== false,
-    ),
-  );
-  await showLatchCursor(tabId, {
-    x: target.x,
-    y: target.y,
-    agent,
-    label: `${agent} · Typing`,
-    status: "type",
-    waitMs: 240,
-    durationMs: 1_200,
-  });
-  await sendDebuggerCommand(tabId, "Input.insertText", { text: params.text ?? "" });
-  recordActivity("action", `Typed into ${params.ref ?? params.selector}`, {
-    tabId,
-    characterCount: (params.text ?? "").length,
-  });
-  return { tabId, target, characterCount: (params.text ?? "").length };
-}
-
 const KEY_CODES = {
   Enter: { code: "Enter", keyCode: 13 },
   Escape: { code: "Escape", keyCode: 27 },
@@ -1639,34 +1598,6 @@ const KEY_CODES = {
   PageDown: { code: "PageDown", keyCode: 34 },
   " ": { code: "Space", keyCode: 32 },
 };
-
-async function browserPressKey(params, agent = DEFAULT_AGENT_NAME) {
-  const tabId = await resolveAttachedTabId(params.tabId, agent);
-  const key = params.key;
-  const definition = KEY_CODES[key] ?? {
-    code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
-    keyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0,
-  };
-  const common = {
-    key,
-    code: definition.code,
-    windowsVirtualKeyCode: definition.keyCode,
-    nativeVirtualKeyCode: definition.keyCode,
-  };
-  await showLatchCursor(tabId, { agent, label: `${agent} · ${key}`, status: "key", durationMs: 1_000 });
-  await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...common });
-  if (key.length === 1) {
-    await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", {
-      type: "char",
-      ...common,
-      text: key,
-      unmodifiedText: key,
-    });
-  }
-  await sendDebuggerCommand(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...common });
-  recordActivity("action", `Pressed ${key}`, { tabId });
-  return { tabId, key };
-}
 
 async function waitForTabComplete(tabId, timeoutMs) {
   const existing = await chrome.tabs.get(tabId);
@@ -1738,7 +1669,15 @@ async function browserNavigate(params, agent = DEFAULT_AGENT_NAME) {
   }
   await showLatchCursor(tabId, { agent, label: `${agent} · Navigating`, status: "navigate", waitMs: 140, durationMs: 900 });
   await chrome.tabs.update(tabId, { url: params.url });
-  const tab = await waitForTabComplete(tabId, params.timeoutMs ?? 20_000);
+  const loaded = await raceDialog(tabId, waitForTabComplete(tabId, params.timeoutMs ?? 20_000));
+  if (loaded?.dialogOpened) {
+    return {
+      tabId,
+      dialog: loaded.dialogOpened,
+      note: "The page opened a dialog (often “Leave site?”) before navigating. Answer it with browser_dialog.",
+    };
+  }
+  const tab = loaded;
   await showLatchCursor(tabId, { x: 28, y: 28, agent, label: `${agent} · Loaded`, status: "done", durationMs: 1_000 });
   recordActivity("navigate", `Navigated to ${tab.url}`, { tabId });
   return { tabId, url: tab.url, title: tab.title };
@@ -1772,6 +1711,16 @@ async function browserWaitFor(params, agent = DEFAULT_AGENT_NAME) {
   throw browserError("WAIT_TIMEOUT", `Page condition was not met within ${timeoutMs}ms.`);
 }
 
+/** Width of a base64 PNG, read from its IHDR header. */
+function pngWidth(base64) {
+  try {
+    const header = atob(String(base64).slice(0, 32));
+    return ((header.charCodeAt(16) << 24) | (header.charCodeAt(17) << 16) | (header.charCodeAt(18) << 8) | header.charCodeAt(19)) >>> 0;
+  } catch {
+    return null;
+  }
+}
+
 async function browserScreenshot(params, agent = DEFAULT_AGENT_NAME) {
   const tabId = await resolveAttachedTabId(params.tabId, agent);
   const captureParams = { format: "png", captureBeyondViewport: Boolean(params.fullPage) };
@@ -1788,6 +1737,8 @@ async function browserScreenshot(params, agent = DEFAULT_AGENT_NAME) {
   }
   const result = await sendDebuggerCommand(tabId, "Page.captureScreenshot", captureParams);
   const tab = await chrome.tabs.get(tabId);
+  const view = await evaluate(tabId, "({ width: innerWidth, height: innerHeight, devicePixelRatio })").catch(() => null);
+  const imageWidth = pngWidth(result.data);
   recordActivity("read", `Captured ${params.fullPage ? "full-page" : "viewport"} screenshot`, { tabId });
   return {
     tabId,
@@ -1795,6 +1746,11 @@ async function browserScreenshot(params, agent = DEFAULT_AGENT_NAME) {
     fullPage: Boolean(params.fullPage),
     mimeType: "image/png",
     data: result.data,
+    viewport: view ? { width: view.width, height: view.height } : undefined,
+    devicePixelRatio: view?.devicePixelRatio,
+    // Screenshot pixels per CSS pixel: divide a point in the image by this to
+    // get the { x, y } that pointer tools take.
+    scale: view && imageWidth ? Math.round((imageWidth / (params.fullPage ? imageWidth / (view.devicePixelRatio || 1) : view.width)) * 1000) / 1000 : undefined,
   };
 }
 
@@ -1819,7 +1775,11 @@ async function browserNetwork(params, agent = DEFAULT_AGENT_NAME) {
 async function browserEvaluate(params, agent = DEFAULT_AGENT_NAME) {
   const tabId = await resolveAttachedTabId(params.tabId, agent);
   await showLatchCursor(tabId, { agent, label: `${agent} · Running`, status: "working", durationMs: 1_000 });
-  const value = await evaluate(tabId, params.expression, { awaitPromise: true });
+  const value = await evaluate(tabId, params.expression, {
+    awaitPromise: true,
+    pageCode: true,
+    verbose: params.verbose === true,
+  });
   recordActivity("evaluate", "Evaluated JavaScript", { tabId });
   return { tabId, value };
 }
@@ -1850,10 +1810,33 @@ function agentSummary() {
   return summary;
 }
 
+// The version and a hash of this very file. The server hashes the background.js
+// on disk the same way, so a mismatch means Chrome is still running code from
+// before the last edit and the extension needs a reload.
+let extensionInfoPromise = null;
+
+function extensionInfo() {
+  extensionInfoPromise ??= (async () => {
+    const version = chrome.runtime.getManifest?.().version ?? null;
+    let build = null;
+    try {
+      const bytes = await (await fetch(chrome.runtime.getURL("background.js"))).arrayBuffer();
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      build = [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 12);
+    } catch {
+      // Unavailable in tests and some embedders; the version still reports.
+    }
+    return { version, build, id: chrome.runtime.id };
+  })();
+  return extensionInfoPromise;
+}
+
 async function browserStatus(_params, agent = null) {
   const tabs = await browserTabs();
   return {
     connected: Boolean(nativePort),
+    extension: await extensionInfo(),
+    dialogs: await dialogsForAgent(agent),
     // The name this caller is actually using, which may be a callsign variant
     // of the one it asked for.
     agent,
@@ -1987,6 +1970,885 @@ async function browserCloseTab(params, agent = DEFAULT_AGENT_NAME) {
   return { tabId, closed: true };
 }
 
+// --- Agent input ----------------------------------------------------------
+// Every synthetic input event goes through sendInput, which marks a short
+// "the agent is acting" window on the tab. Page-side listeners see CDP input
+// as trusted events, so this window is what tells the agent's input apart
+// from the user's own (see the user-activity section).
+const agentInputUntil = new Map();
+const AGENT_INPUT_WINDOW_MS = 500;
+
+function markAgentInput(tabId) {
+  agentInputUntil.set(tabId, Date.now() + AGENT_INPUT_WINDOW_MS);
+}
+
+function agentIsActing(tabId, at = Date.now()) {
+  return (agentInputUntil.get(tabId) ?? 0) >= at;
+}
+
+async function sendInput(tabId, method, params) {
+  markAgentInput(tabId);
+  try {
+    return await raceDialog(tabId, sendDebuggerCommand(tabId, method, params));
+  } finally {
+    markAgentInput(tabId);
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const clamp = (value, min, max, fallback) =>
+  Number.isFinite(value) ? Math.min(Math.max(value, min), max) : fallback;
+
+// --- Waiting for debugger events --------------------------------------------
+// `${tabId}:${method}` -> Set of resolvers, settled by the onEvent listener.
+const debuggerEventWaiters = new Map();
+
+function waitForDebuggerEvent(tabId, method, timeoutMs) {
+  const key = `${tabId}:${method}`;
+  let resolver;
+  const promise = new Promise((resolve) => {
+    resolver = resolve;
+    const timer = setTimeout(() => {
+      debuggerEventWaiters.get(key)?.delete(resolver);
+      resolve(null);
+    }, timeoutMs);
+    resolver = (value) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const set = debuggerEventWaiters.get(key) ?? new Set();
+    set.add(resolver);
+    debuggerEventWaiters.set(key, set);
+  });
+  promise.cancel = () => {
+    debuggerEventWaiters.get(key)?.delete(resolver);
+    resolver(null);
+  };
+  return promise;
+}
+
+function settleDebuggerEventWaiters(tabId, method, params) {
+  const key = `${tabId}:${method}`;
+  const set = debuggerEventWaiters.get(key);
+  if (!set?.size) return;
+  debuggerEventWaiters.delete(key);
+  for (const resolve of set) resolve(params);
+}
+
+// --- JavaScript dialogs -----------------------------------------------------
+// An open alert/confirm/prompt/beforeunload freezes the page: Runtime.evaluate
+// and input events simply hang. Dialogs are tracked per tab so every command
+// fails fast with DIALOG_OPEN instead, and browser_dialog answers them.
+const pendingDialogs = new Map();
+const dialogWaiters = new Map();
+
+function dialogOpenError(tabId) {
+  const dialog = pendingDialogs.get(tabId);
+  return browserError(
+    "DIALOG_OPEN",
+    `A JavaScript ${dialog?.type ?? "dialog"} is open in tab ${tabId}: “${dialog?.message ?? ""}”. ` +
+      "Answer it with browser_dialog (accept: true or false) before anything else.",
+    { dialog },
+  );
+}
+
+/** Settles with `promise`, or with { dialogOpened } if a dialog opens first. */
+async function raceDialog(tabId, promise) {
+  promise.catch(() => {});
+  let resolveDialog;
+  const opened = new Promise((resolve) => {
+    resolveDialog = resolve;
+  });
+  const set = dialogWaiters.get(tabId) ?? new Set();
+  set.add(resolveDialog);
+  dialogWaiters.set(tabId, set);
+  try {
+    return await Promise.race([promise, opened.then((dialog) => ({ dialogOpened: dialog }))]);
+  } finally {
+    set.delete(resolveDialog);
+  }
+}
+
+function dialogOpenedOn(tabId, params) {
+  const dialog = {
+    type: params.type,
+    message: String(params.message ?? "").slice(0, 500),
+    defaultPrompt: params.defaultPrompt || undefined,
+    url: params.url,
+    openedAt: new Date().toISOString(),
+  };
+  pendingDialogs.set(tabId, dialog);
+  recordActivity("dialog", `A ${dialog.type} dialog opened: ${dialog.message}`, { tabId });
+  for (const resolve of dialogWaiters.get(tabId) ?? []) resolve(dialog);
+  broadcastStateUpdate();
+}
+
+async function browserDialog(params, agent = DEFAULT_AGENT_NAME) {
+  const tabId = await resolveAttachedTabId(params.tabId, agent);
+  const dialog = pendingDialogs.get(tabId);
+  if (!dialog) throw browserError("NO_DIALOG", `No JavaScript dialog is open in tab ${tabId}.`);
+  if (params.accept === undefined) return { tabId, dialog, handled: false };
+  await sendDebuggerCommand(tabId, "Page.handleJavaScriptDialog", {
+    accept: Boolean(params.accept),
+    ...(typeof params.promptText === "string" ? { promptText: params.promptText } : {}),
+  });
+  pendingDialogs.delete(tabId);
+  recordActivity("dialog", `${params.accept ? "Accepted" : "Dismissed"} the ${dialog.type} dialog`, { tabId });
+  return { tabId, dialog, handled: true, accepted: Boolean(params.accept) };
+}
+
+/** The open dialogs in this agent's tabs, for browser_status. */
+async function dialogsForAgent(agent) {
+  const dialogs = {};
+  for (const [tabId, dialog] of pendingDialogs) {
+    if (!agent || (await ownerOfTab(tabId)) === agent) dialogs[tabId] = dialog;
+  }
+  return dialogs;
+}
+
+// --- Points, hit tests, and the mouse --------------------------------------
+const MODIFIER_BITS = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
+const MODIFIER_ALIASES = {
+  alt: "Alt", option: "Alt", opt: "Alt",
+  ctrl: "Control", control: "Control",
+  meta: "Meta", cmd: "Meta", command: "Meta", super: "Meta", win: "Meta",
+  shift: "Shift",
+};
+const BUTTON_BITS = { left: 1, right: 2, middle: 4 };
+
+function modifierName(raw) {
+  const name = MODIFIER_ALIASES[String(raw).toLowerCase()];
+  if (!name) throw browserError("INVALID_KEY", `Unknown modifier: ${raw}. Use Ctrl, Shift, Alt, or Meta.`);
+  return name;
+}
+
+function modifierMask(modifiers = []) {
+  return (modifiers ?? []).reduce((mask, raw) => mask | MODIFIER_BITS[modifierName(raw)], 0);
+}
+
+/**
+ * Resolves where a pointer action lands, in CSS pixels of the viewport. Runs in
+ * the page. A target is either { x, y } or an element ({ ref | selector }) with
+ * an optional { offsetX, offsetY } from its top-left corner. Elements are only
+ * scrolled when they are not already fully on screen, so resolving a drag's
+ * second end does not move its first.
+ */
+function resolvePointTarget(target, refAttribute) {
+  let x;
+  let y;
+  if (target.ref || target.selector) {
+    const selector = target.ref ? `[${refAttribute}="${CSS.escape(target.ref)}"]` : target.selector;
+    const element = querySelectorDeep(selector);
+    if (!element) throw new Error(`Element not found: ${selector}`);
+    let rect = element.getBoundingClientRect();
+    if (rect.top < 0 || rect.left < 0 || rect.bottom > innerHeight || rect.right > innerWidth) {
+      element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      rect = element.getBoundingClientRect();
+    }
+    if (rect.width <= 0 || rect.height <= 0) throw new Error(`Element is not visible: ${selector}`);
+    x = rect.left + (Number.isFinite(target.offsetX) ? target.offsetX : rect.width / 2);
+    y = rect.top + (Number.isFinite(target.offsetY) ? target.offsetY : rect.height / 2);
+  } else if (Number.isFinite(target.x) && Number.isFinite(target.y)) {
+    x = target.x;
+    y = target.y;
+  } else {
+    throw new Error("Provide a ref, a selector, or x and y.");
+  }
+  if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)) {
+    throw new Error(
+      `Point (${Math.round(x)}, ${Math.round(y)}) is outside the viewport (${innerWidth}x${innerHeight} CSS px). ` +
+        "Coordinates are CSS pixels of the visible viewport; scroll the target into view first.",
+    );
+  }
+  return { x, y };
+}
+
+/** The element actually under a point, piercing open shadow roots. Runs in the page. */
+function describeElementAt(x, y, refAttribute) {
+  let element = document.elementFromPoint(x, y);
+  while (element?.shadowRoot) {
+    const inner = element.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === element) break;
+    element = inner;
+  }
+  if (!element) return null;
+  const text = String(element.innerText ?? element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+  const refHolder = element.closest?.(`[${refAttribute}]`);
+  return {
+    tag: element.tagName.toLowerCase(),
+    id: element.id || undefined,
+    ref: refHolder?.getAttribute(refAttribute) || undefined,
+    role: element.getAttribute("role") || undefined,
+    name: element.getAttribute("aria-label") || undefined,
+    text: text || undefined,
+    draggable: element.closest?.('[draggable="true"]') ? true : undefined,
+  };
+}
+
+async function locatePoint(tabId, target) {
+  const point = await evaluate(
+    tabId,
+    functionExpression(
+      resolvePointTarget,
+      { ref: target?.ref, selector: target?.selector, x: target?.x, y: target?.y, offsetX: target?.offsetX, offsetY: target?.offsetY },
+      REF_ATTRIBUTE,
+    ),
+  );
+  const hit = await evaluate(tabId, functionExpression(describeElementAt, point.x, point.y, REF_ATTRIBUTE));
+  return { point: { x: Math.round(point.x * 10) / 10, y: Math.round(point.y * 10) / 10 }, hit };
+}
+
+function describeTarget(target) {
+  if (!target) return "the page";
+  if (target.ref || target.selector) return target.ref ?? target.selector;
+  return `(${Math.round(target.x)}, ${Math.round(target.y)})`;
+}
+
+async function mouseEvent(tabId, type, point, extra = {}) {
+  return sendInput(tabId, "Input.dispatchMouseEvent", { type, x: point.x, y: point.y, ...extra });
+}
+
+// --- Tabs opened by an action -------------------------------------------------
+const openedTabWatchers = new Map();
+
+/** Collects tabs opened by `tabId` while an action runs. */
+function watchOpenedTabs(tabId) {
+  const opened = [];
+  const set = openedTabWatchers.get(tabId) ?? new Set();
+  set.add(opened);
+  openedTabWatchers.set(tabId, set);
+  return {
+    async collect(settleMs = 250) {
+      await sleep(settleMs);
+      set.delete(opened);
+      // Adoption into the agent's group runs on its own; give it a moment so
+      // the caller can use the tab id straight away.
+      const deadline = Date.now() + 3_000;
+      while (opened.some((id) => !attachedTabs.has(id)) && Date.now() < deadline) await sleep(100);
+      return opened;
+    },
+  };
+}
+
+function noteOpenedTab(tab) {
+  for (const list of openedTabWatchers.get(tab.openerTabId) ?? []) list.push(tab.id);
+}
+
+// --- Click, hover, drag ---------------------------------------------------------
+async function browserClick(params, agent = DEFAULT_AGENT_NAME) {
+  const tabId = await resolveAttachedTabId(params.tabId, agent);
+  const button = params.button ?? "left";
+  if (!BUTTON_BITS[button]) throw browserError("INVALID_TARGET", `Unknown button: ${button}`);
+  const clickCount = clamp(params.clickCount, 1, 3, 1);
+  const modifiers = modifierMask(params.modifiers);
+  const { point, hit } = await locatePoint(tabId, params);
+
+  await showLatchCursor(tabId, { x: point.x, y: point.y, agent, status: "working", waitMs: 280, durationMs: 1_150 });
+  await showLatchCursor(tabId, {
+    x: point.x,
+    y: point.y,
+    agent,
+    label: `${agent} · Click`,
+    status: "click",
+    pulse: true,
+    durationMs: 1_150,
+  });
+
+  const opened = watchOpenedTabs(tabId);
+  let dialog = null;
+  await mouseEvent(tabId, "mouseMoved", point, { modifiers });
+  for (let count = 1; count <= clickCount && !dialog; count++) {
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      const result = await mouseEvent(tabId, type, point, {
+        button,
+        buttons: type === "mousePressed" ? BUTTON_BITS[button] : 0,
+        clickCount: count,
+        modifiers,
+      });
+      if (result?.dialogOpened) {
+        dialog = result.dialogOpened;
+        break;
+      }
+    }
+  }
+  const openedTabIds = await opened.collect();
+  const label = describeTarget(params);
+  recordActivity("action", `Clicked ${label}`, { tabId });
+  return {
+    tabId,
+    clicked: label,
+    point,
+    hit,
+    ...(button !== "left" ? { button } : {}),
+    ...(clickCount > 1 ? { clickCount } : {}),
+    ...(dialog ? { dialog } : {}),
+    ...(openedTabIds.length ? { openedTabId: openedTabIds[0], openedTabIds } : {}),
+  };
+}
+
+async function browserHover(params, agent = DEFAULT_AGENT_NAME) {
+  const tabId = await resolveAttachedTabId(params.tabId, agent);
+  const { point, hit } = await locatePoint(tabId, params);
+  await showLatchCursor(tabId, { x: point.x, y: point.y, agent, label: `${agent} · Hover`, status: "working", durationMs: 800 });
+  await mouseEvent(tabId, "mouseMoved", point, { modifiers: modifierMask(params.modifiers) });
+  await sleep(clamp(params.holdMs, 0, 5_000, 150));
+  recordActivity("action", `Hovered ${describeTarget(params)}`, { tabId });
+  return { tabId, hovered: describeTarget(params), point, hit };
+}
+
+/**
+ * Press at `from`, move along an interpolated path, release at `to`.
+ *
+ * Drags are always intercepted. If the page starts an HTML5 drag (a draggable
+ * element, a sortable list), Chrome hands over the drag data instead of
+ * starting a native drag, and it is dropped on the target with real
+ * dragEnter/dragOver/drop events. Without interception a native drag would
+ * start and never end in an automated tab, swallowing every later input.
+ */
+async function performDrag(tabId, from, to, { steps, holdMs, modifiers }) {
+  await sendDebuggerCommand(tabId, "Input.setInterceptDrags", { enabled: true });
+  const intercepted = waitForDebuggerEvent(tabId, "Input.dragIntercepted", 600_000);
+  let dragData = null;
+  intercepted.then((event) => {
+    dragData = event;
+  });
+  try {
+    await mouseEvent(tabId, "mouseMoved", from, { modifiers });
+    await mouseEvent(tabId, "mousePressed", from, { button: "left", buttons: 1, clickCount: 1, modifiers });
+    await sleep(holdMs);
+    for (let step = 1; step <= steps && !dragData; step++) {
+      const t = step / steps;
+      await mouseEvent(
+        tabId,
+        "mouseMoved",
+        { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t },
+        { button: "left", buttons: 1, modifiers },
+      );
+    }
+    // The intercept event trails the move that triggered it.
+    await sleep(60);
+    if (dragData) {
+      for (const type of ["dragEnter", "dragOver", "drop"]) {
+        await sendInput(tabId, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data: dragData.data, modifiers });
+      }
+    }
+    await mouseEvent(tabId, "mouseReleased", to, { button: "left", buttons: 0, clickCount: 1, modifiers });
+    return dragData ? "html5" : "pointer";
+  } finally {
+    intercepted.cancel();
+    await sendDebuggerCommand(tabId, "Input.setInterceptDrags", { enabled: false }).catch(() => {});
+  }
+}
+
+async function browserDrag(params, agent = DEFAULT_AGENT_NAME) {
+  const tabId = await resolveAttachedTabId(params.tabId, agent);
+  if (!params.from || !params.to) throw browserError("INVALID_TARGET", "Pass both `from` and `to`.");
+  // Resolving one end can scroll the page and move the other, so resolve until
+  // both are stable (elements already on screen are never scrolled).
+  let from = await locatePoint(tabId, params.from);
+  let to = await locatePoint(tabId, params.to);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const again = await locatePoint(tabId, params.from);
+    const stable = again.point.x === from.point.x && again.point.y === from.point.y;
+    from = again;
+    if (stable) break;
+    to = await locatePoint(tabId, params.to);
+  }
+  const steps = clamp(params.steps, 1, 100, 12);
+  const holdMs = clamp(params.holdMs, 0, 5_000, 80);
+  const modifiers = modifierMask(params.modifiers);
+
+  await showLatchCursor(tabId, { x: from.point.x, y: from.point.y, agent, label: `${agent} · Drag`, status: "working", waitMs: 200, durationMs: 900 });
+  const mode = await performDrag(tabId, from.point, to.point, { steps, holdMs, modifiers });
+  await showLatchCursor(tabId, { x: to.point.x, y: to.point.y, agent, label: `${agent} · Drop`, status: "click", pulse: true, durationMs: 900 });
+  recordActivity("action", `Dragged ${describeTarget(params.from)} to ${describeTarget(params.to)}`, { tabId });
+  return { tabId, mode, steps, from, to };
+}
+
+// --- Keyboard -----------------------------------------------------------------
+const KEY_DEFINITIONS = {
+  ...KEY_CODES,
+  Insert: { code: "Insert", keyCode: 45 },
+  Shift: { code: "ShiftLeft", keyCode: 16 },
+  Control: { code: "ControlLeft", keyCode: 17 },
+  Alt: { code: "AltLeft", keyCode: 18 },
+  Meta: { code: "MetaLeft", keyCode: 91 },
+  ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, { code: `F${i + 1}`, keyCode: 112 + i }])),
+};
+const KEY_ALIASES = {
+  esc: "Escape", escape: "Escape", enter: "Enter", return: "Enter", tab: "Tab", space: " ",
+  backspace: "Backspace", delete: "Delete", del: "Delete", up: "ArrowUp", down: "ArrowDown",
+  left: "ArrowLeft", right: "ArrowRight", home: "Home", end: "End", pageup: "PageUp",
+  pagedown: "PageDown", insert: "Insert",
+};
+const PUNCTUATION_CODES = {
+  "-": ["Minus", 189], "=": ["Equal", 187], "[": ["BracketLeft", 219], "]": ["BracketRight", 221],
+  ";": ["Semicolon", 186], "'": ["Quote", 222], ",": ["Comma", 188], ".": ["Period", 190],
+  "/": ["Slash", 191], "\\": ["Backslash", 220], "`": ["Backquote", 192],
+};
+// Editing shortcuts do nothing from a synthetic key event unless Chrome is told
+// which editing command they stand for.
+const EDITING_COMMANDS = { a: "selectAll", c: "copy", x: "cut", v: "paste", z: "undo", y: "redo" };
+
+function normalizeKeyName(raw) {
+  if (raw.length === 1) return raw;
+  const alias = KEY_ALIASES[raw.toLowerCase()];
+  if (alias) return alias;
+  const known = Object.keys(KEY_DEFINITIONS).find((name) => name.toLowerCase() === raw.toLowerCase());
+  if (known) return known;
+  throw browserError("INVALID_KEY", `Unknown key: ${raw}`);
+}
+
+/** "Ctrl+Shift+A" -> { modifiers: ["Control", "Shift"], key: "A" }. */
+function parseKeyCombo(combo) {
+  const raw = String(combo ?? "");
+  if (!raw) throw browserError("INVALID_KEY", "Pass a key, such as Enter or Ctrl+A.");
+  if (raw.length === 1) return { modifiers: [], key: raw };
+  const parts = raw.endsWith("++") ? [...raw.slice(0, -2).split("+"), "+"] : raw.split("+");
+  const key = normalizeKeyName(parts.pop().trim());
+  return { modifiers: parts.map((part) => modifierName(part.trim())), key };
+}
+
+function keyDefinition(key) {
+  if (KEY_DEFINITIONS[key]) return KEY_DEFINITIONS[key];
+  if (/^[a-z]$/i.test(key)) return { code: `Key${key.toUpperCase()}`, keyCode: key.toUpperCase().charCodeAt(0) };
+  if (/^[0-9]$/.test(key)) return { code: `Digit${key}`, keyCode: 48 + Number(key) };
+  const punctuation = PUNCTUATION_CODES[key];
+  if (punctuation) return { code: punctuation[0], keyCode: punctuation[1] };
+  return { code: "", keyCode: 0 };
+}
+
+async function pressKeyCombo(tabId, combo) {
+  const { modifiers, key } = typeof combo === "string" ? parseKeyCombo(combo) : combo;
+  let mask = 0;
+  for (const modifier of modifiers) {
+    mask |= MODIFIER_BITS[modifier];
+    const definition = KEY_DEFINITIONS[modifier];
+    await sendInput(tabId, "Input.dispatchKeyEvent", {
+      type: "rawKeyDown", key: modifier, code: definition.code,
+      windowsVirtualKeyCode: definition.keyCode, nativeVirtualKeyCode: definition.keyCode, modifiers: mask,
+    });
+  }
+  const definition = keyDefinition(key);
+  const shortcut = modifiers.some((modifier) => modifier !== "Shift");
+  const shifted = modifiers.includes("Shift");
+  const keyValue = key.length === 1 && shifted && /[a-z]/.test(key) ? key.toUpperCase() : key;
+  const text = shortcut ? "" : key === "Enter" ? "\r" : key.length === 1 ? keyValue : "";
+  const command = shortcut && key.length === 1 ? EDITING_COMMANDS[key.toLowerCase()] : null;
+  const common = {
+    key: keyValue,
+    code: definition.code,
+    windowsVirtualKeyCode: definition.keyCode,
+    nativeVirtualKeyCode: definition.keyCode,
+    modifiers: mask,
+  };
+  const down = await sendInput(tabId, "Input.dispatchKeyEvent", {
+    type: text ? "keyDown" : "rawKeyDown",
+    ...common,
+    ...(text ? { text, unmodifiedText: text } : {}),
+    ...(command ? { commands: [command === "undo" && shifted ? "redo" : command] } : {}),
+  });
+  if (down?.dialogOpened) return down.dialogOpened;
+  const up = await sendInput(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...common });
+  if (up?.dialogOpened) return up.dialogOpened;
+  for (const modifier of [...modifiers].reverse()) {
+    mask &= ~MODIFIER_BITS[modifier];
+    const modifierDefinition = KEY_DEFINITIONS[modifier];
+    await sendInput(tabId, "Input.dispatchKeyEvent", {
+      type: "keyUp", key: modifier, code: modifierDefinition.code,
+      windowsVirtualKeyCode: modifierDefinition.keyCode, nativeVirtualKeyCode: modifierDefinition.keyCode, modifiers: mask,
+    });
+  }
+  return null;
+}
+
+async function browserPressKey(params, agent = DEFAULT_AGENT_NAME) {
+  const tabId = await resolveAttachedTabId(params.tabId, agent);
+  const combo = parseKeyCombo(params.key);
+  const repeat = clamp(params.repeat, 1, 100, 1);
+  await showLatchCursor(tabId, { agent, label: `${agent} · ${params.key}`, status: "key", durationMs: 1_000 });
+  let dialog = null;
+  for (let index = 0; index < repeat && !dialog; index++) {
+    dialog = await pressKeyCombo(tabId, combo);
+    if (params.delayMs && index < repeat - 1) await sleep(clamp(params.delayMs, 0, 2_000, 0));
+  }
+  recordActivity("action", `Pressed ${params.key}${repeat > 1 ? ` ×${repeat}` : ""}`, { tabId });
+  return { tabId, key: params.key, ...(repeat > 1 ? { repeat } : {}), ...(dialog ? { dialog } : {}) };
+}
+
+async function typeCharacters(tabId, text, delayMs) {
+  for (const character of text) {
+    if (character === "\n") {
+      await pressKeyCombo(tabId, { modifiers: [], key: "Enter" });
+    } else {
+      const definition = keyDefinition(character);
+      if (!definition.code) {
+        // No physical key for this character (emoji, accents): insert it.
+        await sendInput(tabId, "Input.insertText", { text: character });
+      } else {
+        const common = { key: character, code: definition.code, windowsVirtualKeyCode: definition.keyCode, nativeVirtualKeyCode: definition.keyCode };
+        await sendInput(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...common, text: character, unmodifiedText: character });
+        await sendInput(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...common });
+      }
+    }
+    if (delayMs) await sleep(delayMs);
+  }
+}
+
+async function browserType(params, agent = DEFAULT_AGENT_NAME) {
+  const tabId = await resolveAttachedTabId(params.tabId, agent);
+  const text = params.text ?? "";
+  const target = await evaluate(
+    tabId,
+    functionExpression(focusElement, { ref: params.ref, selector: params.selector }, REF_ATTRIBUTE, params.clear !== false),
+  );
+  await showLatchCursor(tabId, {
+    x: target.x,
+    y: target.y,
+    agent,
+    label: `${agent} · Typing`,
+    status: "type",
+    waitMs: 240,
+    durationMs: 1_200,
+  });
+  const delayMs = clamp(params.delayMs, 0, 1_000, 0);
+  const mode = params.mode ?? (delayMs > 0 ? "keys" : "insert");
+  if (mode === "keys") {
+    await typeCharacters(tabId, text, delayMs);
+  } else {
+    // One insertText: fast for long text, and right for rich editors and IME.
+    await sendInput(tabId, "Input.insertText", { text });
+  }
+  let dialog = null;
+  if (params.submit) dialog = await pressKeyCombo(tabId, { modifiers: [], key: "Enter" });
+  recordActivity("action", `Typed into ${params.ref ?? params.selector}`, { tabId, characterCount: text.length });
+  return {
+    tabId,
+    target,
+    characterCount: text.length,
+    mode,
+    ...(params.submit ? { submitted: true } : {}),
+    ...(dialog ? { dialog } : {}),
+  };
+}
+
+// --- File uploads ---------------------------------------------------------------
+// Paths arrive already validated by the server (absolute, existing, regular
+// files, not secrets). Files are set with DOM.setFileInputFiles, so nothing is
+// read by page JavaScript and no site Content Security Policy is involved.
+
+/** File inputs on the page, or the one a target names. Runs in the page. */
+function findFileInputs(target, refAttribute) {
+  const inputs = querySelectorAllDeep('input[type="file"]');
+  const describe = (input) => ({
+    index: inputs.indexOf(input),
+    id: input.id || undefined,
+    name: input.name || undefined,
+    accept: input.accept || undefined,
+    multiple: input.multiple,
+    label: String(input.labels?.[0]?.innerText || input.getAttribute("aria-label") || "").trim().slice(0, 60) || undefined,
+  });
+  if (target.ref || target.selector) {
+    const selector = target.ref ? `[${refAttribute}="${CSS.escape(target.ref)}"]` : target.selector;
+    const element = querySelectorDeep(selector);
+    if (!element) throw new Error(`Element not found: ${selector}`);
+    // Real file inputs are usually hidden behind a styled button or label, so
+    // visibility is not required, and a label or wrapper resolves to its input.
+    let input = element.matches('input[type="file"]') ? element : null;
+    input ??= element.control?.type === "file" ? element.control : null;
+    input ??= element.closest?.("label")?.control?.type === "file" ? element.closest("label").control : null;
+    input ??= element.querySelector?.('input[type="file"]') ?? null;
+    if (!input) {
+      throw new Error(
+        `${selector} is not a file input and does not contain one. Pass the input (it may be hidden), ` +
+          "or pass clickRef/clickSelector to click the button that opens the file chooser.",
+      );
+    }
+    return { chosen: describe(input) };
+  }
+  return { inputs: inputs.map(describe) };
+}
+
+function uploadedFilesOf(index) {
+  const input = querySelectorAllDeep('input[type="file"]')[index];
+  return [...(input?.files ?? [])].map((file) => ({ name: file.name, size: file.size }));
+}
+
+async function setFilesOnInput(tabId, index, paths, dispatchEvents) {
+  const response = await sendDebuggerCommand(tabId, "Runtime.evaluate", {
+    expression: functionExpression((i) => querySelectorAllDeep('input[type="file"]')[i], index),
+    returnByValue: false,
+  });
+  const objectId = response.result?.objectId;
+  if (!objectId) throw browserError("INVALID_TARGET", "The file input disappeared before files could be set.");
+  try {
+    await sendInput(tabId, "DOM.setFileInputFiles", { files: paths, objectId });
+    if (dispatchEvents) {
+      await sendDebuggerCommand(tabId, "Runtime.callFunctionOn", {
+        objectId,
+        functionDeclaration:
+          "function () { this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }",
+      });
+    }
+  } finally {
+    await sendDebuggerCommand(tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
+  }
+}
+
+async function browserUpload(params, agent = DEFAULT_AGENT_NAME) {
+  const tabId = await resolveAttachedTabId(params.tabId, agent);
+  const files = Array.isArray(params.files) ? params.files : [];
+  const paths = files.map((file) => file.path).filter((path) => typeof path === "string");
+  if (!paths.length || paths.length !== files.length) {
+    throw browserError("INVALID_PATHS", "No validated files were passed. Call browser_upload through the Latch MCP server or CLI.");
+  }
+  const result = { tabId, files: files.map(({ name, size }) => ({ name, size })) };
+
+  if (params.clickRef || params.clickSelector) {
+    // Click something that opens a chooser, and answer the chooser it opens.
+    await sendDebuggerCommand(tabId, "Page.setInterceptFileChooserDialog", { enabled: true });
+    try {
+      const chooser = waitForDebuggerEvent(tabId, "Page.fileChooserOpened", clamp(params.timeoutMs, 500, 30_000, 5_000));
+      const click = await browserClick({ tabId, ref: params.clickRef, selector: params.clickSelector }, agent);
+      const event = await chooser;
+      if (!event) {
+        throw browserError("NO_FILE_CHOOSER", `Clicking ${click.clicked} did not open a file chooser.`, { hit: click.hit });
+      }
+      if (event.mode === "selectSingle" && paths.length > 1) {
+        throw browserError("INVALID_PATHS", "That file chooser accepts a single file.");
+      }
+      await sendInput(tabId, "DOM.setFileInputFiles", { files: paths, backendNodeId: event.backendNodeId });
+      result.target = { clicked: click.clicked, hit: click.hit, mode: event.mode };
+    } finally {
+      await sendDebuggerCommand(tabId, "Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+    }
+  } else {
+    const found = await evaluate(
+      tabId,
+      functionExpression(findFileInputs, { ref: params.ref, selector: params.selector }, REF_ATTRIBUTE),
+    );
+    let chosen = found.chosen;
+    if (!chosen) {
+      if (found.inputs.length === 0) {
+        throw browserError(
+          "NO_FILE_INPUT",
+          "This page has no file input. If a button opens the file chooser, pass it as clickRef or clickSelector.",
+        );
+      }
+      if (found.inputs.length > 1) {
+        throw browserError(
+          "AMBIGUOUS_TARGET",
+          `This page has ${found.inputs.length} file inputs. Pass a selector for the one to use.`,
+          { inputs: found.inputs },
+        );
+      }
+      chosen = found.inputs[0];
+    }
+    if (!chosen.multiple && paths.length > 1) {
+      throw browserError("INVALID_PATHS", "That file input accepts a single file.", { target: chosen });
+    }
+    await setFilesOnInput(tabId, chosen.index, paths, params.dispatchEvents === true);
+    result.target = chosen;
+    result.accepted = await evaluate(tabId, functionExpression(uploadedFilesOf, chosen.index));
+  }
+  recordActivity("upload", `Uploaded ${result.files.map((file) => file.name).join(", ")}`, {
+    tabId,
+    files: result.files,
+  });
+  return result;
+}
+
+// --- Downloads ------------------------------------------------------------------
+// chrome.downloads items do not say which tab started them, so downloads are
+// attributed through the debugger's Page.downloadWillBegin on attached tabs. An
+// agent only ever sees downloads its own tabs started, never the user's.
+const downloadRecords = new Map();
+const pendingDownloadStarts = [];
+const downloadFolders = new Map();
+const downloadWaiters = new Set();
+const downloadCursors = new Map();
+let downloadSequence = 0;
+
+function downloadStartedIn(tabId, params) {
+  const now = Date.now();
+  while (pendingDownloadStarts.length && now - pendingDownloadStarts[0].at > 60_000) pendingDownloadStarts.shift();
+  pendingDownloadStarts.push({
+    tabId,
+    agent: tabAgents.get(tabId) ?? null,
+    url: params.url,
+    suggestedFilename: params.suggestedFilename,
+    at: now,
+  });
+}
+
+function notifyDownloadWaiters(record) {
+  for (const waiter of [...downloadWaiters]) waiter(record);
+}
+
+function attributeDownload(item) {
+  if (downloadRecords.has(item.id)) return downloadRecords.get(item.id);
+  const index = pendingDownloadStarts.findIndex((start) => start.url === item.url || start.url === item.finalUrl);
+  if (index === -1) return null;
+  const [start] = pendingDownloadStarts.splice(index, 1);
+  const record = {
+    seq: ++downloadSequence,
+    id: item.id,
+    tabId: start.tabId,
+    agent: start.agent,
+    url: item.finalUrl || item.url,
+    filename: item.filename || start.suggestedFilename || null,
+    state: item.state ?? "in_progress",
+    totalBytes: item.totalBytes,
+    bytesReceived: item.bytesReceived,
+    startedAt: new Date().toISOString(),
+  };
+  downloadRecords.set(item.id, record);
+  recordActivity("download", `Download started: ${start.suggestedFilename ?? item.url}`, { tabId: start.tabId, agent: start.agent });
+  notifyDownloadWaiters(record);
+  return record;
+}
+
+function publicDownload(record) {
+  const { seq: _seq, agent: _agent, ...rest } = record;
+  return rest;
+}
+
+async function refreshDownload(record) {
+  try {
+    const [item] = await chrome.downloads.search({ id: record.id });
+    if (item) {
+      Object.assign(record, {
+        filename: item.filename || record.filename,
+        state: item.state,
+        totalBytes: item.totalBytes,
+        bytesReceived: item.bytesReceived,
+        error: item.error || undefined,
+      });
+    }
+  } catch {
+    // The download was erased from history.
+  }
+  return record;
+}
+
+if (chrome.downloads) {
+  chrome.downloads.onCreated.addListener((item) => {
+    attributeDownload(item);
+  });
+  chrome.downloads.onChanged.addListener((delta) => {
+    const record = downloadRecords.get(delta.id);
+    if (!record) return;
+    if (delta.filename) record.filename = delta.filename.current;
+    if (delta.state) record.state = delta.state.current;
+    if (delta.error) record.error = delta.error.current;
+    if (delta.totalBytes) record.totalBytes = delta.totalBytes.current;
+    if (delta.state?.current === "complete" || delta.state?.current === "interrupted") {
+      record.endedAt = new Date().toISOString();
+      recordActivity("download", `Download ${delta.state.current}: ${record.filename ?? record.url}`, {
+        tabId: record.tabId,
+        agent: record.agent,
+      });
+    }
+    notifyDownloadWaiters(record);
+  });
+  // Optional per-agent folder, relative to the Downloads directory (Chrome does
+  // not allow anywhere else). Every other download is left exactly as it was.
+  chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
+    try {
+      const record = attributeDownload(item);
+      const folder = record?.agent ? downloadFolders.get(record.agent) : null;
+      if (folder) {
+        suggest({ filename: `${folder}/${item.filename}`, conflictAction: "uniquify" });
+        return;
+      }
+    } catch {
+      // Fall through to Chrome's own choice.
+    }
+    suggest();
+  });
+}
+
+function sanitizeDownloadFolder(raw) {
+  const parts = String(raw)
+    .split(/[\\/]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.some((part) => part === ".." || part === ".")) {
+    throw browserError("INVALID_PATHS", "The download folder must stay inside the Downloads directory.");
+  }
+  return parts.map((part) => part.replace(/[<>:"|?*]/g, "_")).join("/");
+}
+
+function downloadsOf(agent, tabId) {
+  return [...downloadRecords.values()]
+    .filter((record) => record.agent === agent && (tabId === undefined || record.tabId === tabId))
+    .sort((a, b) => b.seq - a.seq);
+}
+
+async function browserDownloads(params, agent = DEFAULT_AGENT_NAME) {
+  if (!chrome.downloads) throw browserError("UNSUPPORTED", "Reload the Latch extension to grant the downloads permission.");
+  const tabId = params.tabId === undefined ? undefined : await resolveAttachedTabId(params.tabId, agent);
+  if (params.folder !== undefined) {
+    const folder = params.folder ? sanitizeDownloadFolder(params.folder) : "";
+    if (folder) downloadFolders.set(agent, folder);
+    else downloadFolders.delete(agent);
+  }
+  const records = downloadsOf(agent, tabId).slice(0, clamp(params.limit, 1, 50, 20));
+  await Promise.all(records.map(refreshDownload));
+  return { downloads: records.map(publicDownload), folder: downloadFolders.get(agent) ?? null };
+}
+
+/**
+ * Waits for this agent's next download to finish and returns its final path.
+ * "Next" means the oldest download this agent has not yet been handed by this
+ * tool, so a download that finished before the call is not missed.
+ */
+async function browserDownloadWait(params, agent = DEFAULT_AGENT_NAME) {
+  if (!chrome.downloads) throw browserError("UNSUPPORTED", "Reload the Latch extension to grant the downloads permission.");
+  const tabId = params.tabId === undefined ? undefined : await resolveAttachedTabId(params.tabId, agent);
+  const timeoutMs = clamp(params.timeoutMs, 100, 600_000, 60_000);
+  const cursor = downloadCursors.get(agent) ?? 0;
+  const candidate = () =>
+    downloadsOf(agent, tabId)
+      .filter((record) => record.seq > cursor)
+      .sort((a, b) => a.seq - b.seq)[0] ?? null;
+
+  const record = await new Promise((resolve, reject) => {
+    const check = () => {
+      const next = candidate();
+      if (next && (next.state === "complete" || next.state === "interrupted")) finish(resolve, next);
+    };
+    const timer = setTimeout(() => {
+      const next = candidate();
+      finish(
+        reject,
+        browserError(
+          "WAIT_TIMEOUT",
+          next
+            ? `The download of ${next.filename ?? next.url} did not finish within ${timeoutMs}ms.`
+            : `No download started in your tabs within ${timeoutMs}ms.`,
+          next ? { download: publicDownload(next) } : undefined,
+        ),
+      );
+    }, timeoutMs);
+    const finish = (callback, value) => {
+      clearTimeout(timer);
+      downloadWaiters.delete(check);
+      callback(value);
+    };
+    downloadWaiters.add(check);
+    check();
+  });
+  await refreshDownload(record);
+  downloadCursors.set(agent, Math.max(downloadCursors.get(agent) ?? 0, record.seq));
+  if (record.state === "interrupted") {
+    throw browserError("DOWNLOAD_FAILED", `The download of ${record.url} failed: ${record.error ?? "interrupted"}.`, {
+      download: publicDownload(record),
+    });
+  }
+  return { ...publicDownload(record), path: record.filename };
+}
+
 // The status an agent shows while a command runs, and the one it settles on
 // when the command succeeds. Attaching rests on "connected" and detaching on
 // "idle"; everything else rests on "done".
@@ -2007,6 +2869,12 @@ const COMMAND_STATUSES = {
   browser_network: { busy: "reading", rest: "done" },
   browser_evaluate: { busy: "working", rest: "done" },
   browser_close_tab: { busy: "working", rest: "done" },
+  browser_hover: { busy: "clicking", rest: "done" },
+  browser_drag: { busy: "clicking", rest: "done" },
+  browser_upload: { busy: "working", rest: "done" },
+  browser_dialog: { busy: "working", rest: "done" },
+  browser_downloads: { busy: "reading", rest: "done" },
+  browser_download_wait: { busy: "waiting", rest: "done" },
 };
 
 async function dispatchBrowserCommand(method, params) {
@@ -2035,6 +2903,12 @@ async function dispatchBrowserCommand(method, params) {
     browser_open: browserOpen,
     browser_new_tab: browserNewTab,
     browser_close_tab: browserCloseTab,
+    browser_hover: browserHover,
+    browser_drag: browserDrag,
+    browser_upload: browserUpload,
+    browser_dialog: browserDialog,
+    browser_downloads: browserDownloads,
+    browser_download_wait: browserDownloadWait,
   };
   const command = commands[method];
   if (!command) {
@@ -2078,8 +2952,18 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!tabId || !attachedTabs.has(tabId)) {
     return;
   }
+  settleDebuggerEventWaiters(tabId, method, params);
 
-  if (method === "Runtime.consoleAPICalled") {
+  if (method === "Page.javascriptDialogOpening") {
+    dialogOpenedOn(tabId, params);
+  } else if (method === "Page.javascriptDialogClosed") {
+    pendingDialogs.delete(tabId);
+    broadcastStateUpdate();
+  } else if (method === "Page.windowOpen") {
+    windowOpenedFrom(tabId, params);
+  } else if (method === "Page.downloadWillBegin") {
+    downloadStartedIn(tabId, params);
+  } else if (method === "Runtime.consoleAPICalled") {
     addConsoleMessage(tabId, {
       level: params.type,
       text: params.args.map(valueFromRuntimeObject).join(" "),
@@ -2141,7 +3025,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
-async function adoptAgentOwnedTab(tab, agent, reason) {
+async function adoptAgentOwnedTab(tab, agent, reason, { expectedUrl } = {}) {
   if (!tab?.id || attachedTabs.has(tab.id) || attachingTabs.has(tab.id)) {
     return;
   }
@@ -2149,6 +3033,9 @@ async function adoptAgentOwnedTab(tab, agent, reason) {
     const readyTab = isControllableUrl(tab.url)
       ? tab
       : await waitForControllableTab(tab.id, 20_000);
+    // A popup matched by timing must also have loaded the site its opener
+    // asked for, so a tab the user opened at the same moment is never taken.
+    if (expectedUrl && originForUrl(readyTab.url) !== originForUrl(expectedUrl)) return;
     await attachTab(readyTab.id, agent);
     recordActivity("tab", reason, { tabId: readyTab.id, url: readyTab.url, agent });
   } catch (error) {
@@ -2156,6 +3043,42 @@ async function adoptAgentOwnedTab(tab, agent, reason) {
       recordActivity("error", `Could not adopt tab: ${error.message}`, { tabId: tab.id });
     }
   }
+}
+
+// --- Popups -----------------------------------------------------------------
+// For noopener links (every target=_blank today) Chrome reports the window's
+// *active* tab as openerTabId, which is not the tab that opened it and may
+// belong to the user or another agent. The opener's own Page.windowOpen event
+// is reliable, so new tabs are matched to it first, by timing, and adopted only
+// if they load the URL that was asked for.
+const POPUP_MATCH_MS = 2_000;
+const recentWindowOpens = [];
+const recentUnmatchedTabs = [];
+
+function pruneRecent(list) {
+  const now = Date.now();
+  while (list.length && now - list[0].at > POPUP_MATCH_MS) list.shift();
+}
+
+function claimPopup(tab, open) {
+  noteOpenedTab({ id: tab.id, openerTabId: open.openerTabId });
+  const agent = tabAgents.get(open.openerTabId);
+  if (agent && attachedTabs.has(open.openerTabId)) {
+    void adoptAgentOwnedTab(tab, agent, `Adopted a tab opened by ${agent}`, { expectedUrl: open.url });
+  }
+}
+
+function windowOpenedFrom(tabId, params) {
+  pruneRecent(recentUnmatchedTabs);
+  const open = { openerTabId: tabId, url: params.url, at: Date.now() };
+  const index = recentUnmatchedTabs.findIndex((entry) => entry.tab.id !== tabId);
+  if (index !== -1) {
+    const [entry] = recentUnmatchedTabs.splice(index, 1);
+    claimPopup(entry.tab, open);
+    return;
+  }
+  pruneRecent(recentWindowOpens);
+  recentWindowOpens.push(open);
 }
 
 async function adoptTabsInAgentGroup(groupId) {
@@ -2179,18 +3102,36 @@ async function adoptTabsInAgentGroup(groupId) {
 }
 
 chrome.tabs.onCreated.addListener((tab) => {
-  // A tab inherits the agent of whichever tab opened it, or of the agent group
-  // it was created inside.
-  const openerAgent = tab.openerTabId && attachedTabs.has(tab.openerTabId)
-    ? tabAgents.get(tab.openerTabId) ?? null
-    : null;
-  const agent = openerAgent ?? agentForGroupId(tab.groupId);
-  if (agent) {
-    void adoptAgentOwnedTab(tab, agent, `Adopted a tab opened by ${agent}`);
+  pruneRecent(recentWindowOpens);
+  const open = recentWindowOpens.shift();
+  if (open) {
+    claimPopup(tab, open);
+    return;
   }
+  // A tab created inside an agent's group belongs to that agent. Otherwise it
+  // may be a popup whose windowOpen event has not arrived yet.
+  const groupAgent = agentForGroupId(tab.groupId);
+  if (groupAgent) {
+    void adoptAgentOwnedTab(tab, groupAgent, `Adopted a tab opened in the ${groupAgent} group`);
+    return;
+  }
+  const entry = { tab, at: Date.now() };
+  recentUnmatchedTabs.push(entry);
+  // No windowOpen claimed it (a Ctrl+click or middle-click, for example): fall
+  // back to Chrome's opener, which is accurate for those.
+  setTimeout(() => {
+    const index = recentUnmatchedTabs.indexOf(entry);
+    if (index === -1) return;
+    recentUnmatchedTabs.splice(index, 1);
+    if (tab.openerTabId && attachedTabs.has(tab.openerTabId)) {
+      claimPopup(tab, { openerTabId: tab.openerTabId, url: null });
+    }
+  }, POPUP_MATCH_MS);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  pendingDialogs.delete(tabId);
+  agentInputUntil.delete(tabId);
   attachedTabs.delete(tabId);
   attachingTabs.delete(tabId);
   cursorPositions.delete(tabId);

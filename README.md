@@ -78,7 +78,7 @@ Everything is local. No cloud service, no remote browser, no account.
 ```bash
 git clone https://github.com/freezetheworld/latch.git
 cd latch
-npm install
+npm ci
 ```
 
 **2. Load the extension**
@@ -261,14 +261,21 @@ using a real scroll container, a genuine wheel event is sent before giving up.
 
 | Tool | Purpose |
 | --- | --- |
-| `browser_status` | Check the bridge and tab attachments |
+| `browser_status` | Check the bridge, versions, and tab attachments; lists `problems` with fixes when something is wrong |
 | `browser_tabs` | List Chrome tabs |
 | `browser_attach` / `browser_detach` | Start or stop controlling a tab |
 | `browser_snapshot` | Read visible text, element refs, and scroll position |
 | `browser_scroll` | Scroll the page, a container, or an element into view |
 | `browser_navigate` | Navigate to a URL |
-| `browser_click` / `browser_type` / `browser_press_key` | Act on page controls |
-| `browser_wait_for` | Wait for a selector or text |
+| `browser_click` | Click an element, a point inside it, or viewport `{x, y}`; right/middle, double-click, modifiers |
+| `browser_hover` | Move the mouse over an element or point (hover menus) |
+| `browser_drag` | Press, move along a path, release; HTML5 drag-and-drop is detected and dropped |
+| `browser_type` | Type into a field: one-step insert, or key by key with `delayMs`; `submit` presses Enter |
+| `browser_press_key` | A key or combo (`Ctrl+A`, `Shift+Tab`, `Meta+Enter`), with `repeat` |
+| `browser_upload` | Put local files into a file input, or answer the chooser a button opens |
+| `browser_dialog` | Read, accept, or dismiss an alert/confirm/prompt/“Leave site?” dialog |
+| `browser_downloads` / `browser_download_wait` | List downloads from your tabs; wait for the next one and get its path |
+| `browser_wait_for` | Wait for a selector or text, up to 3 minutes |
 | `browser_screenshot` | Capture the viewport or full page |
 | `browser_console` | Read console messages and JavaScript errors |
 | `browser_network` | Read recent requests and response status |
@@ -277,6 +284,25 @@ using a real scroll container, a genuine wheel event is sent before giving up.
 | `browser_new_tab` / `browser_close_tab` | Force a separate tab, or close an attached one |
 
 Every tool accepts an optional `agent` parameter.
+
+### Coordinates
+
+Pointer tools take `{ x, y }` in **CSS pixels of the visible viewport** — the same space as the
+`bounds` in a snapshot. Screenshots are in device pixels, so each one returns `devicePixelRatio` and
+`scale` (screenshot pixels per CSS pixel): a point at `(px, py)` in the image is
+`{ x: px / scale, y: py / scale }`. Every pointer tool returns `hit`, the element actually under the
+point (through open shadow roots), so an agent can check it hit what it meant to. Use coordinates
+only for canvases, WebGL, maps and similar surfaces; everywhere else a ref or selector is sturdier.
+
+### Uploads
+
+`browser_upload` sets files with the DevTools Protocol (`DOM.setFileInputFiles`), so no page
+JavaScript reads them and no site Content Security Policy is involved. The file input may be hidden;
+when the page creates it only on click, pass the button as `clickRef`/`clickSelector` and Latch
+answers the file chooser it opens. Paths are checked on your machine first: absolute, existing,
+regular files only (symlinks resolved, never a folder). Files in secrets locations — `~/.ssh`,
+`~/.aws`, `~/.gnupg`, `.env` files, keys and keychains, browser profiles — are refused unless the
+call passes `allowSensitive: true`.
 
 ## CLI
 
@@ -328,9 +354,21 @@ boundaries:
 
 - The native host listens on a **user-only Unix socket** (`0700` directory, `0600` socket).
 - Chrome accepts native messages only from the **exact extension ID** supplied at install.
-- Control is scoped to tabs **explicitly attached** through the popup or `browser_attach`.
+- Control is scoped to tabs **explicitly attached** through the popup, `browser_attach`, or
+  `browser_open`, plus popups those tabs open.
 - Chrome internal pages and extension pages are **rejected**.
 - Password input values are **masked** in page snapshots.
+- **No action crosses into a tab outside the agent's group.** Every tool, including coordinate
+  clicks, drags, uploads, dialogs and downloads, resolves its tab through the same group lock, and
+  pointer input is dispatched into that tab only; a point outside its viewport is refused.
+- **Uploads read only the explicit file paths given**, never a folder, and refuse secrets locations
+  unless `allowSensitive: true` is passed. Paths are validated by the MCP server or CLI on your
+  machine before Chrome sees them.
+- **Downloads are attributed to the tab that started them.** An agent lists and waits for only its
+  own tabs' downloads, never your download history.
+- **Uploads, downloads, and dialogs are logged** in the extension's activity log.
+- Latch has **no CAPTCHA solving and never stores passwords**. Logins, CAPTCHAs, and payments go
+  through `browser_handoff`, which hands the tab to you.
 - Nothing leaves your machine. There is no server, no telemetry, no account.
 
 Latch does **not** use macOS Screen Recording, Accessibility, AppleScript, or desktop mouse and
@@ -343,9 +381,14 @@ truly needs it and you are watching.
 ## Development
 
 ```bash
-npm run verify   # syntax + JSON checks, then the test suite
+npm run verify   # syntax + JSON + dependency checks, then the test suite
 npm test
+npm run fixtures # serve tests/fixtures/playground.html on http://127.0.0.1:8765 for manual checks
+node tests/e2e/phase1.js  # end to end in a throwaway Chromium profile (needs Playwright)
 ```
+
+`npm run check` fails when dependencies are missing and warns when the native host is not
+registered or the extension is not installed.
 
 The suite covers native-message framing, the JSON line protocol, native-host manifest generation,
 runtime staging, agent-name resolution and colouring, the full local bridge end to end, and the MCP
@@ -374,6 +417,33 @@ claude mcp remove latch   # and the equivalent for your other agents
 ```
 
 ## Troubleshooting
+
+**Start with the doctor.** It checks dependencies, the native-host registration, whether Chrome is
+running, which profiles have the extension and whether it is enabled, the socket, and whether the
+extension Chrome is running matches this checkout:
+
+```bash
+node cli/latch.js doctor
+```
+
+Agents get the same diagnosis from `browser_status`, which answers even when Chrome is unreachable.
+Each problem has a code an agent can branch on:
+
+| Code | Meaning |
+| --- | --- |
+| `DEPENDENCIES_MISSING` | `node_modules` is missing; run `npm ci` |
+| `NATIVE_HOST_NOT_REGISTERED` | Run `npm run install-host`, then restart Chrome |
+| `NATIVE_HOST_STALE` | `~/.latch/runtime` is older than this checkout; run `npm run install-host` |
+| `CHROME_NOT_RUNNING` | Open Chrome |
+| `EXTENSION_NOT_INSTALLED` / `EXTENSION_DISABLED` | Load or enable Latch in `chrome://extensions` |
+| `BRIDGE_NOT_RUNNING` | Chrome is up but the host is not; press Retry in the popup or reload Latch |
+| `EXTENSION_OUTDATED` | The loaded extension is not this checkout's code; reload Latch in `chrome://extensions` |
+
+The extension and server compare a hash of `extension/background.js`, so `EXTENSION_OUTDATED` also
+catches an edit that has not been reloaded yet.
+
+**MCP server shows `CONNECTION_CLOSED`** — run `node server/mcp-server.js` yourself. A missing
+`node_modules` now prints `Latch: dependencies missing — run "npm ci" in <path>`.
 
 **Popup says Offline** — confirm the extension ID shown in the popup matches the one passed to
 `install-host`, then fully quit and reopen Chrome.
