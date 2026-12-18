@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
+import fs from "node:fs";
 import process from "node:process";
 import { resolveAgentName, resolveSessionId } from "../server/agent-identity.js";
 import { callBridge, isBridgeUnavailable } from "../server/bridge-client.js";
 import { diagnose, summarizeProblems } from "../server/doctor.js";
+import { agentLogPath, formatLogEntry, logToolCall, readAgentLog, sessionLoggingEnabled } from "../server/session-log.js";
 import { validateUploadPaths } from "../server/upload-paths.js";
 
 const USAGE = `Usage: latch [--agent NAME] <command> [options]
@@ -40,6 +42,9 @@ Commands:
   open <url> [--active] [--no-reuse] [--timeout-ms N]  Open or reuse a tab
   new-tab <url> [--active] [--no-attach] [--timeout-ms N]  Open a new tab
   close-tab                           Close an attached tab
+  batch <steps.json | -> [--continue-on-error] [--timeout-ms N]
+                                      Run several steps in one call: [{ "tool": "click", "params": {...} }]
+  log [--last N]                      Show this agent's session log (enable logging with --log or LATCH_LOG=1)
 
 Options:
   --agent NAME      Name this agent. Becomes the title of the Chrome tab group
@@ -52,6 +57,7 @@ Options:
   --x/--y N         Viewport point in CSS pixels (canvases and other non-DOM surfaces)
   --timeout-ms N    Timeout in milliseconds (default 20000; wait-for allows up to 180000)
   --verbose         Include full error details (evaluate)
+  --log             Record this call in ~/.latch/logs/<agent>.jsonl (as LATCH_LOG=1 does)
   --help            Show this help
 `;
 
@@ -59,6 +65,9 @@ Options:
 // or a literal value the flag sets.
 const OPTIONS = {
   "--agent": ["agent", "string"],
+  "--last": ["last", "int"],
+  "--log": ["log", true],
+  "--continue-on-error": ["stopOnError", false],
   "--tab-id": ["tabId", "int"],
   "--ref": ["ref", "string"],
   "--selector": ["selector", "string"],
@@ -171,7 +180,7 @@ function buildParams(command, options, positional) {
   // Every request names its agent; the extension groups tabs by that name.
   // The session id lets the extension tell two shells running the same agent
   // apart, so the second one gets a callsign instead of a duplicate name.
-  const { agent, save: _save, allowSensitive, networkIdleMs, clip, ...rest } = options;
+  const { agent, save: _save, allowSensitive, networkIdleMs, clip, log: _log, last: _last, ...rest } = options;
   const p = { ...rest, agent: resolveAgentName(agent), session: resolveSessionId() };
   if (networkIdleMs !== undefined) p.networkIdle = { idleMs: networkIdleMs };
   if (clip) {
@@ -212,6 +221,9 @@ function buildParams(command, options, positional) {
       else if (positional[0] === "dismiss") p.accept = false;
       else if (positional[0]) fail("dialog takes accept or dismiss");
       break;
+    case "batch":
+      p.steps = readBatchSteps(required("A steps file (or - for stdin)"));
+      break;
     case "upload":
       if (!positional.length) fail("upload needs at least one file path");
       try {
@@ -250,7 +262,53 @@ const COMMAND_MAP = {
   open: "browser_open",
   "new-tab": "browser_new_tab",
   "close-tab": "browser_close_tab",
+  batch: "browser_batch",
 };
+
+/**
+ * Steps from a JSON file (or stdin): an array, or { steps: [...] }. Tool names
+ * may be CLI commands ("click") or MCP names ("browser_click"). Upload paths
+ * are validated here, exactly as for `latch upload`; any `files` in the input
+ * is ignored.
+ */
+function readBatchSteps(source) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(source === "-" ? 0 : source, "utf8"));
+  } catch (error) {
+    fail(`Cannot read batch steps from ${source}: ${error.message}`);
+  }
+  const steps = Array.isArray(parsed) ? parsed : parsed?.steps;
+  if (!Array.isArray(steps) || !steps.length) fail("Batch steps must be a non-empty array of { tool, params }");
+  return steps.map((step, index) => {
+    const tool = COMMAND_MAP[step?.tool] ?? step?.tool;
+    if (!Object.values(COMMAND_MAP).includes(tool)) fail(`Step ${index + 1}: unknown tool ${JSON.stringify(step?.tool)}`);
+    const { files: _ignored, paths, allowSensitive, ...params } = step.params ?? {};
+    if (tool === "browser_upload") {
+      try {
+        params.files = validateUploadPaths(paths ?? [], { allowSensitive: allowSensitive === true });
+      } catch (error) {
+        fail(JSON.stringify({ error: `Step ${index + 1}: ${error.message}`, code: error.code }, null, 2));
+      }
+    } else if (paths !== undefined) {
+      params.paths = paths;
+    }
+    return { tool, params };
+  });
+}
+
+function runLog(options) {
+  const agent = resolveAgentName(options.agent);
+  const entries = readAgentLog(agent, { last: options.last ?? 50 });
+  if (!entries.length) {
+    process.stdout.write(
+      `No log for "${agent}" in ${agentLogPath(agent)}.\n` +
+        "Logging is off by default: set LATCH_LOG=1 for the MCP server, or pass --log to the CLI.\n",
+    );
+    return;
+  }
+  process.stdout.write(entries.map(formatLogEntry).join("\n") + "\n");
+}
 
 async function runDoctor() {
   const report = await diagnose();
@@ -261,15 +319,24 @@ async function runDoctor() {
 async function main() {
   const { command, options, positional } = parseArgs(process.argv);
   if (command === "doctor") return runDoctor();
+  if (command === "log") return runLog(options);
   const method = COMMAND_MAP[command];
   if (!method) fail(`Unknown command: ${command}\n\n${USAGE}`);
   const params = buildParams(command, options, positional);
 
   try {
     // The bridge timeout follows the command's own timeoutMs, plus headroom.
-    const result = await callBridge(method, params);
+    const startedAt = Date.now();
+    const log = options.log === true || sessionLoggingEnabled();
+    let result;
+    try {
+      result = await callBridge(method, params);
+    } catch (error) {
+      if (log) logToolCall({ agent: params.agent, session: params.session, tool: method, params, startedAt, error });
+      throw error;
+    }
+    if (log) logToolCall({ agent: params.agent, session: params.session, tool: method, params, startedAt, result });
     if (command === "screenshot" && result?.data && options.save) {
-      const fs = await import("node:fs");
       fs.writeFileSync(options.save, Buffer.from(result.data, "base64"));
       const { data: _data, ...meta } = result;
       process.stdout.write(`Screenshot saved to ${options.save}\n`);

@@ -322,6 +322,7 @@ using a real scroll container, a genuine wheel event is sent before giving up.
 | `browser_type` | Type into a field: one-step insert, or key by key with `delayMs`; `submit` presses Enter |
 | `browser_press_key` | A key or combo (`Ctrl+A`, `Shift+Tab`, `Meta+Enter`), with `repeat` |
 | `browser_upload` | Put local files into a file input, or answer the chooser a button opens |
+| `browser_batch` | Run a known sequence of steps in one call, each checked like a single call |
 | `browser_dialog` | Read, accept, or dismiss an alert/confirm/prompt/“Leave site?” dialog |
 | `browser_handoff` | Hand a step to the user with a banner and a Done button; waits for them |
 | `browser_downloads` / `browser_download_wait` | List downloads from your tabs; wait for the next one and get its path |
@@ -353,6 +354,35 @@ answers the file chooser it opens. Paths are checked on your machine first: abso
 regular files only (symlinks resolved, never a folder). Files in secrets locations — `~/.ssh`,
 `~/.aws`, `~/.gnupg`, `.env` files, keys and keychains, browser profiles — are refused unless the
 call passes `allowSensitive: true`.
+
+### Batches
+
+`browser_batch` runs steps the agent already knows — fill three fields, press Enter, wait for the
+result — in one round trip:
+
+```json
+{ "steps": [
+  { "tool": "browser_type", "params": { "ref": "e4", "text": "Ada" } },
+  { "tool": "browser_click", "params": { "ref": "e9" } },
+  { "tool": "browser_wait_for", "params": { "text": "Saved", "timeoutMs": 30000 } }
+] }
+```
+
+Each step goes through the same checks as a single call (your tab group only, dialogs, the user's
+activity, upload path checks) and reports its own result; the batch stops at the first failure
+unless `stopOnError: false`. Steps without a `tabId` use the batch's tab. Screenshots and handoffs
+are not batched. From the shell: `latch batch steps.json` (or `-` for stdin).
+
+### Session log
+
+Set `LATCH_LOG=1` in the MCP server's environment (or pass `--log` to the CLI) and every tool call
+is appended to `~/.latch/logs/<agent>.jsonl`: tool, parameters, duration, outcome and a short result
+summary. Typed text is recorded only as its length, long code is cut short, and screenshots are
+saved beside the log and referenced by path. Logs rotate at 5 MB.
+
+```bash
+latch log --agent "Claude Code" --last 50
+```
 
 ## CLI
 
@@ -416,7 +446,12 @@ boundaries:
   machine before Chrome sees them.
 - **Downloads are attributed to the tab that started them.** An agent lists and waits for only its
   own tabs' downloads, never your download history.
-- **Uploads, downloads, and dialogs are logged** in the extension's activity log.
+- **Uploads, downloads, dialogs, and handoffs are logged** in the extension's activity log.
+- **Batches get no shortcuts.** Every step of `browser_batch` runs through the same checks as a
+  single call, under the batch's own agent identity; upload steps are path-checked before anything
+  runs, and a `files` list supplied by the caller is discarded.
+- The optional **session log** stays on your machine (`~/.latch/logs`, user-only permissions) and
+  records typed text only as its length.
 - Latch has **no CAPTCHA solving and never stores passwords**. Logins, CAPTCHAs, and payments go
   through `browser_handoff`, which hands the tab to you.
 - Nothing leaves your machine. There is no server, no telemetry, no account.
@@ -435,14 +470,16 @@ npm run verify   # syntax + JSON + dependency checks, then the test suite
 npm test
 npm run fixtures # serve tests/fixtures/playground.html on http://127.0.0.1:8765 for manual checks
 node tests/e2e/phase1.js  # end to end in a throwaway Chromium profile (needs Playwright)
+                          # phase1.js … phase5.js each cover one area
 ```
 
 `npm run check` fails when dependencies are missing and warns when the native host is not
 registered or the extension is not installed.
 
 The suite covers native-message framing, the JSON line protocol, native-host manifest generation,
-runtime staging, agent-name resolution and colouring, the full local bridge end to end, and the MCP
-tool interface.
+runtime staging, agent-name resolution and colouring, the full local bridge end to end, the MCP
+tool interface, bridge timeouts, upload path checks, tab ownership for every tool (batches
+included), user versus agent input, stable refs, and the session log.
 
 ```text
 extension/   MV3 service worker, toolbar popup, icons

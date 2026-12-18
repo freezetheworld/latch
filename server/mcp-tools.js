@@ -5,6 +5,7 @@ import { z } from "zod";
 import { resolveAgentName, resolveSessionId } from "./agent-identity.js";
 import { bridgeTimeoutFor, callBridge as callBridgeSocket, isBridgeUnavailable } from "./bridge-client.js";
 import { diagnose, packageVersion, repoExtensionInfo, summarizeProblems } from "./doctor.js";
+import { logToolCall, sessionLoggingEnabled } from "./session-log.js";
 import { validateUploadPaths } from "./upload-paths.js";
 
 const VERSION = packageVersion() ?? "0.0.0";
@@ -36,9 +37,14 @@ async function callBridge(method, params = {}, extra) {
         .catch(() => {});
     }, PROGRESS_INTERVAL_MS);
   }
+  const startedAt = Date.now();
+  const log = sessionLoggingEnabled() && method !== "browser_status";
   try {
-    return await callBridgeSocket(method, params, { timeoutMs: bridgeTimeoutFor(method, params) });
+    const result = await callBridgeSocket(method, params, { timeoutMs: bridgeTimeoutFor(method, params) });
+    if (log) logToolCall({ agent: params.agent, session: params.session, tool: method, params, startedAt, result });
+    return result;
   } catch (error) {
+    if (log) logToolCall({ agent: params.agent, session: params.session, tool: method, params, startedAt, error });
     if (isBridgeUnavailable(error)) {
       // Say *why* the bridge is down, not just that it is.
       const report = await diagnose({ probeBridge: false }).catch(() => null);
@@ -92,6 +98,13 @@ const optionalAgent = z
  * Every tool takes an optional `agent`. It is resolved here rather than in each
  * tool so a caller that omits it still gets a sensible, stable group name.
  */
+// Upload paths are checked here, on this machine, before anything reaches
+// Chrome. Any `files` list the caller supplied is discarded: the extension
+// trusts `files`, so it must only ever come from validateUploadPaths.
+function prepareUpload({ paths, allowSensitive, files: _ignored, ...rest }) {
+  return { ...rest, files: validateUploadPaths(paths, { allowSensitive: allowSensitive === true }) };
+}
+
 function registerBrowserTool(name, definition, method = name) {
   const { prepare, ...toolDefinition } = definition;
   const definitionWithAgent = {
@@ -171,7 +184,10 @@ server.registerTool(
 
 registerBrowserTool("browser_tabs", {
   title: "List Chrome tabs",
-  description: "List open Chrome tabs, including which agent each attached tab belongs to.",
+  description:
+    "List open Chrome tabs and which agent owns each attached one. Use it to find a tab the user " +
+    "mentioned or to see your own tabs; you can act only in tabs in your own group, so to work on a " +
+    "page, use browser_open rather than attaching to a tab listed here.",
   inputSchema: {},
 });
 
@@ -186,7 +202,9 @@ registerBrowserTool("browser_attach", {
 
 registerBrowserTool("browser_detach", {
   title: "Detach a Chrome tab",
-  description: "Stop controlling a Chrome tab. Only tabs in this agent's own group can be detached.",
+  description:
+    "Stop controlling a tab and release it, leaving it open for the user. Use it when " +
+    "you are done with a tab the user wants to keep. Only tabs in your own group can be detached.",
   inputSchema: { tabId: optionalTabId },
 });
 
@@ -239,7 +257,10 @@ registerBrowserTool("browser_scroll", {
 
 registerBrowserTool("browser_navigate", {
   title: "Navigate an attached tab",
-  description: "Navigate an attached tab to any normal HTTP, HTTPS, or file URL.",
+  description:
+    "Load a URL in one of your tabs, replacing the current page, and wait for it to load. Use it to " +
+    "move on within a task; to start working on a site, browser_open is usually better because it " +
+    "reuses or creates a tab in your group. HTTP, HTTPS and file URLs only.",
   inputSchema: {
     url: z.string().url(),
     tabId: optionalTabId,
@@ -369,9 +390,47 @@ registerBrowserTool("browser_upload", {
     tabId: optionalTabId,
     effect: optionalEffect,
   },
-  prepare: ({ paths, allowSensitive, ...rest }) => ({
+  prepare: prepareUpload,
+});
+
+const BATCH_TOOLS = [
+  "browser_snapshot", "browser_scroll", "browser_navigate", "browser_click", "browser_hover",
+  "browser_drag", "browser_type", "browser_press_key", "browser_upload", "browser_dialog",
+  "browser_wait_for", "browser_console", "browser_network", "browser_evaluate",
+  "browser_downloads", "browser_download_wait", "browser_open", "browser_new_tab",
+  "browser_close_tab", "browser_attach", "browser_detach", "browser_tabs",
+];
+
+registerBrowserTool("browser_batch", {
+  title: "Run several browser steps at once",
+  description:
+    "Run a known sequence of steps in one call — for example fill three fields, press Enter, and " +
+    "wait for the result — instead of one round trip per step. Each step is { tool, params } with " +
+    "the same params as that tool; steps without tabId use the batch's tab. Every step is checked " +
+    "exactly like a single call (your tab group only, dialogs, the user's activity). Stops at the " +
+    "first failure unless stopOnError is false, and returns each step's result. Use it only when you " +
+    "already know the steps: when a step depends on what the page shows, call tools one by one. " +
+    "Screenshots and handoffs cannot be batched.",
+  inputSchema: {
+    steps: z
+      .array(
+        z.object({
+          tool: z.enum(BATCH_TOOLS),
+          params: z.record(z.string(), z.any()).default({}),
+        }),
+      )
+      .min(1)
+      .max(50),
+    stopOnError: z.boolean().default(true),
+    timeoutMs: z.number().int().min(1_000).max(600_000).optional().describe("Bound on the whole batch; by default each step gets its usual time."),
+    tabId: optionalTabId,
+  },
+  prepare: ({ steps, ...rest }) => ({
     ...rest,
-    files: validateUploadPaths(paths, { allowSensitive }),
+    steps: steps.map((step) => ({
+      tool: step.tool,
+      params: step.tool === "browser_upload" ? prepareUpload(step.params ?? {}) : { ...(step.params ?? {}) },
+    })),
   }),
 });
 
@@ -525,7 +584,9 @@ server.registerTool(
 
 registerBrowserTool("browser_console", {
   title: "Read browser console",
-  description: "Read captured console messages and JavaScript errors from an attached tab.",
+  description:
+    "Read the page's console messages and uncaught JavaScript errors since you attached. Use it when " +
+    "something on the page silently does nothing or breaks, to see whether the site threw an error.",
   inputSchema: {
     tabId: optionalTabId,
     clear: z.boolean().default(false),
@@ -534,7 +595,10 @@ registerBrowserTool("browser_console", {
 
 registerBrowserTool("browser_network", {
   title: "Read browser network activity",
-  description: "Read recent request URLs, methods, response statuses, MIME types, and failures.",
+  description:
+    "Read the page's recent requests: URL, method, status, type, and failures. Use it to tell whether " +
+    "a form submit or upload reached the server and what it answered (e.g. 413, 500) when the page " +
+    "itself shows nothing useful.",
   inputSchema: {
     tabId: optionalTabId,
     clear: z.boolean().default(false),
@@ -544,7 +608,9 @@ registerBrowserTool("browser_network", {
 registerBrowserTool("browser_evaluate", {
   title: "Evaluate JavaScript",
   description:
-    "Evaluate JavaScript in an explicitly attached tab. Use only when DOM snapshot actions are insufficient.",
+    "Run a JavaScript expression in one of your tabs and return its value. Use it only to read state " +
+      "that snapshots do not show; to click, type, scroll or upload, use those tools, which send real " +
+      "input. Errors come back short ({ error, line, column }); pass verbose: true for the full exception.",
   inputSchema: {
     expression: z.string().min(1),
     verbose: z
@@ -593,7 +659,7 @@ registerBrowserTool("browser_new_tab", {
 
 registerBrowserTool("browser_close_tab", {
   title: "Close an attached tab",
-  description: "Close a tab currently attached to this agent.",
+  description: "Close one of your tabs when you are finished with it. Tabs outside your group cannot be closed.",
   inputSchema: { tabId: optionalTabId },
 });
 

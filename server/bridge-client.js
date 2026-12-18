@@ -20,7 +20,19 @@ const METHOD_TIMEOUTS_MS = {
  * timeoutMs (wait_for, navigate, open, new_tab, ...) gets that plus headroom,
  * so a 60 s or 180 s wait is never cut off by a fixed 30 s bridge limit.
  */
+export const BATCH_BRIDGE_TIMEOUT_CAP_MS = 600_000;
+
 export function bridgeTimeoutFor(method, params = {}) {
+  if (method === "browser_batch") {
+    // An explicit timeoutMs bounds the whole batch. Otherwise each step gets
+    // what it would get on its own, so a batch never times out sooner than
+    // the same calls made one by one.
+    const explicit = Number(params?.timeoutMs);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit + BRIDGE_TIMEOUT_HEADROOM_MS;
+    const steps = Array.isArray(params?.steps) ? params.steps : [];
+    const total = steps.reduce((sum, step) => sum + bridgeTimeoutFor(step?.tool, step?.params ?? {}), 0);
+    return Math.min(BATCH_BRIDGE_TIMEOUT_CAP_MS, Math.max(DEFAULT_BRIDGE_TIMEOUT_MS, total));
+  }
   const base = METHOD_TIMEOUTS_MS[method] ?? DEFAULT_BRIDGE_TIMEOUT_MS;
   const requested = Number(params?.timeoutMs);
   if (Number.isFinite(requested) && requested > 0) {

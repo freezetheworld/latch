@@ -126,6 +126,13 @@ Errors come back as JSON: `{ "error": "...", "code": "..." }`. A failed `browser
 - **Downloads:** after the click that starts one, call `browser_download_wait`; it returns the final
   `path`.
 
+## Batches
+
+When you already know a sequence of steps — fill several fields, submit, wait for the result — run
+them with `browser_batch` instead of one call each. Check the returned `steps`: the batch stops at
+the first failure and says which step and why. Do not batch steps that depend on what the page
+shows after an earlier step; call those one by one.
+
 ## The user shares your tabs
 
 - Results carry `userActiveRecently`. When it is true, the user touched the page; re-read it before

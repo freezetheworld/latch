@@ -3616,6 +3616,73 @@ const COMMAND_STATUSES = {
   browser_handoff: { busy: "waiting", rest: "done" },
 };
 
+// browser_batch runs several commands in one round trip. Each step goes back
+// through dispatchBrowserCommand as the same agent and session, so ownership,
+// polite mode, handoffs and dialogs are enforced per step exactly as they are
+// for single calls. Screenshots return image data, which belongs in its own
+// call; a nested batch would only hide the per-step results.
+const BATCH_MAX_STEPS = 50;
+const BATCH_EXCLUDED = new Set(["browser_batch", "browser_screenshot", "browser_handoff"]);
+
+async function browserBatch(request) {
+  const steps = Array.isArray(request.steps) ? request.steps : [];
+  if (!steps.length) throw browserError("INVALID_BATCH", "Provide steps: [{ tool, params }].");
+  if (steps.length > BATCH_MAX_STEPS) {
+    throw browserError("INVALID_BATCH", `A batch holds at most ${BATCH_MAX_STEPS} steps; this one has ${steps.length}.`);
+  }
+  for (const [index, step] of steps.entries()) {
+    const tool = String(step?.tool ?? "");
+    if (BATCH_EXCLUDED.has(tool)) {
+      throw browserError("INVALID_BATCH", `Step ${index + 1}: ${tool} cannot run inside a batch; call it on its own.`);
+    }
+  }
+  const stopOnError = request.stopOnError !== false;
+  const deadline = Number.isFinite(request.timeoutMs) ? Date.now() + request.timeoutMs : Infinity;
+  const results = [];
+  let tabId = Number.isInteger(request.tabId) ? request.tabId : undefined;
+  for (const [index, step] of steps.entries()) {
+    if (Date.now() > deadline) {
+      results.push({ step: index + 1, tool: step.tool, ok: false, code: "BATCH_TIMEOUT", error: "Batch timeoutMs reached before this step." });
+      break;
+    }
+    const stepParams = { ...(step.params ?? {}) };
+    delete stepParams.agent;
+    delete stepParams.session;
+    if (stepParams.tabId === undefined && tabId !== undefined) stepParams.tabId = tabId;
+    const startedAt = Date.now();
+    try {
+      const result = await dispatchBrowserCommand(step.tool, {
+        ...stepParams,
+        agent: request.agent,
+        session: request.session,
+      });
+      // Later steps follow the tab the batch is working in.
+      if (tabId === undefined && Number.isInteger(result?.tabId)) tabId = result.tabId;
+      results.push({ step: index + 1, tool: step.tool, ok: true, ms: Date.now() - startedAt, result });
+    } catch (error) {
+      results.push({
+        step: index + 1,
+        tool: step.tool,
+        ok: false,
+        ms: Date.now() - startedAt,
+        code: error?.code ?? "COMMAND_FAILED",
+        error: error?.message ?? String(error),
+        ...(error?.details ? { details: error.details } : {}),
+      });
+      if (stopOnError) break;
+    }
+  }
+  const failed = results.filter((entry) => !entry.ok).length;
+  return {
+    ...(tabId !== undefined ? { tabId } : {}),
+    ok: failed === 0 && results.length === steps.length,
+    completed: results.filter((entry) => entry.ok).length,
+    failed,
+    skipped: steps.length - results.length,
+    steps: results,
+  };
+}
+
 async function dispatchBrowserCommand(method, params) {
   const request = params ?? {};
   // The caller names itself, but two sessions of the same agent ask for the
@@ -3649,6 +3716,7 @@ async function dispatchBrowserCommand(method, params) {
     browser_downloads: browserDownloads,
     browser_download_wait: browserDownloadWait,
     browser_handoff: browserHandoff,
+    browser_batch: browserBatch,
   };
   const command = commands[method];
   if (!command) {

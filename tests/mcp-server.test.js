@@ -25,6 +25,7 @@ test("MCP server advertises the complete browser tool set", async () => {
       result.tools.map((tool) => tool.name).sort(),
       [
         "browser_attach",
+        "browser_batch",
         "browser_click",
         "browser_close_tab",
         "browser_console",

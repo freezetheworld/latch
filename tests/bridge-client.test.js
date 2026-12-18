@@ -19,6 +19,17 @@ test("the bridge waits as long as the command's own timeoutMs, plus headroom", (
   assert.equal(bridgeTimeoutFor("browser_click", {}), 30_000);
 });
 
+test("a batch waits as long as its steps would one by one", () => {
+  const steps = [
+    { tool: "browser_click", params: { ref: "e1" } },
+    { tool: "browser_wait_for", params: { text: "Done", timeoutMs: 120_000 } },
+  ];
+  assert.equal(bridgeTimeoutFor("browser_batch", { steps }), 30_000 + 125_000);
+  assert.equal(bridgeTimeoutFor("browser_batch", { steps, timeoutMs: 20_000 }), 25_000);
+  const many = Array.from({ length: 50 }, () => ({ tool: "browser_wait_for", params: { timeoutMs: 180_000 } }));
+  assert.equal(bridgeTimeoutFor("browser_batch", { steps: many }), 600_000);
+});
+
 test("a command outliving the old 30 s limit still gets its answer", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "latch-bridge-"));
   const socketPath = path.join(dir, "bridge.sock");

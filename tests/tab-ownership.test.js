@@ -462,6 +462,55 @@ test("new tools cannot touch another agent's tab or a user tab", async () => {
   }
 });
 
+test("a batch cannot reach a tab outside the agent's group, step by step", async () => {
+  const latch = loadBackground();
+  const tabId = latch.addTab({ url: "https://owner.example/" });
+  const userTab = latch.addTab({ url: "https://mine.example/" });
+  const owner = latch.claimAgentName("Owner Agent", "session-owner");
+  await latch.attachTab(tabId, owner);
+  const intruder = { agent: "Intruder", session: "session-intruder" };
+
+  // The batch's own tabId is inherited by every step, and each step is refused.
+  const viaBatchTab = await latch.dispatchBrowserCommand("browser_batch", {
+    ...intruder,
+    tabId,
+    stopOnError: false,
+    steps: [
+      { tool: "browser_click", params: { x: 5, y: 5 } },
+      { tool: "browser_type", params: { selector: "input", text: "hi" } },
+    ],
+  });
+  assert.equal(viaBatchTab.ok, false);
+  assert.deepEqual([...viaBatchTab.steps.map((step) => step.code)], ["TAB_NOT_IN_YOUR_GROUP", "TAB_NOT_IN_YOUR_GROUP"]);
+
+  // A step naming a tab itself is refused the same way, and stops the batch.
+  const viaStepTab = await latch.dispatchBrowserCommand("browser_batch", {
+    ...intruder,
+    steps: [
+      { tool: "browser_press_key", params: { key: "Enter", tabId: userTab } },
+      { tool: "browser_click", params: { x: 5, y: 5, tabId } },
+    ],
+  });
+  assert.equal(viaStepTab.steps.length, 1);
+  assert.equal(viaStepTab.steps[0].code, "TAB_NOT_ATTACHED");
+  assert.equal(viaStepTab.skipped, 1);
+
+  // A step cannot borrow another agent's identity.
+  const impersonating = await latch.dispatchBrowserCommand("browser_batch", {
+    ...intruder,
+    steps: [{ tool: "browser_click", params: { x: 5, y: 5, tabId, agent: "Owner Agent", session: "session-owner" } }],
+  });
+  assert.equal(impersonating.steps[0].code, "TAB_NOT_IN_YOUR_GROUP");
+
+  // Screenshots, handoffs and nested batches are refused before anything runs.
+  for (const tool of ["browser_screenshot", "browser_handoff", "browser_batch"]) {
+    await assert.rejects(
+      () => latch.dispatchBrowserCommand("browser_batch", { ...intruder, steps: [{ tool, params: {} }] }),
+      (error) => error.code === "INVALID_BATCH",
+    );
+  }
+});
+
 test("downloads are only visible to the agent whose tab started them", async () => {
   const latch = loadBackground();
   const tabId = latch.addTab({ url: "https://owner.example/" });
