@@ -46,6 +46,7 @@ test("MCP server advertises the complete browser tool set", async () => {
         "browser_scroll",
         "browser_snapshot",
         "browser_status",
+        "browser_switch",
         "browser_tabs",
         "browser_type",
         "browser_upload",
@@ -70,7 +71,8 @@ test("MCP server advertises the complete browser tool set", async () => {
 
     // Every advertised tool must exist on both other sides of the bridge, or a
     // caller gets "Unknown browser command" at run time instead of here.
-    const advertised = result.tools.map((tool) => tool.name).sort();
+    // browser_switch lives in the MCP server alone (the CLI has --browser).
+    const advertised = result.tools.map((tool) => tool.name).filter((name) => name !== "browser_switch").sort();
     const background = fs.readFileSync(path.join(projectRoot, "extension", "background.js"), "utf8");
     const commandTable = background.slice(
       background.indexOf("const commands = {"),

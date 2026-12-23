@@ -4,7 +4,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import process from "node:process";
-import { bridgeDirectory, bridgeSocketPath, NATIVE_HOST_NAME } from "./bridge-path.js";
+import {
+  bridgeDirectory,
+  bridgeSocketPath,
+  bridgesDirectory,
+  browserSocketPath,
+  detectLaunchingBrowser,
+  legacyOwnerPath,
+  NATIVE_HOST_NAME,
+} from "./bridge-path.js";
 import {
   encodeJsonLine,
   encodeNativeMessage,
@@ -12,7 +20,10 @@ import {
   NativeMessageDecoder,
 } from "./native-protocol.js";
 
-const socketPath = bridgeSocketPath();
+const legacySocketPath = bridgeSocketPath();
+const browserName = detectLaunchingBrowser();
+// Listening sockets, filled in at startup; shutdown() may run before that.
+const servers = [];
 const pending = new Map();
 const nativeDecoder = new NativeMessageDecoder();
 let shuttingDown = false;
@@ -133,28 +144,77 @@ async function socketIsActive(candidatePath) {
   });
 }
 
-fs.mkdirSync(bridgeDirectory(), { recursive: true, mode: 0o700 });
-fs.chmodSync(bridgeDirectory(), 0o700);
-if (fs.existsSync(socketPath)) {
-  if (await socketIsActive(socketPath)) {
-    log(`Another bridge is already listening at ${socketPath}`);
+/** Removes a socket file left behind by a host that died; false if one is live. */
+async function claimable(candidatePath) {
+  if (!fs.existsSync(candidatePath)) return true;
+  if (await socketIsActive(candidatePath)) return false;
+  fs.unlinkSync(candidatePath);
+  return true;
+}
+
+function listen(server, candidatePath) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(candidatePath, () => {
+      server.off("error", reject);
+      fs.chmodSync(candidatePath, 0o600);
+      resolve();
+    });
+  });
+}
+
+for (const directory of [bridgeDirectory(), bridgesDirectory()]) {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  fs.chmodSync(directory, 0o700);
+}
+
+// Every browser gets its own socket, named after it, so agents can choose
+// between Brave and Chrome. A second profile of the same browser becomes
+// "chrome-2", and so on.
+let bridgeName = browserName;
+let socketPath = browserSocketPath(bridgeName);
+for (let index = 2; !(await claimable(socketPath)); index++) {
+  if (index > 20) {
+    log(`No free bridge socket for ${browserName}`);
     process.exit(1);
   }
-  fs.unlinkSync(socketPath);
+  bridgeName = `${browserName}-${index}`;
+  socketPath = browserSocketPath(bridgeName);
 }
 
 const server = net.createServer(handleClient);
+servers.push({ server, path: socketPath });
+try {
+  await listen(server, socketPath);
+} catch (error) {
+  log(`Socket server failed: ${error.message}`);
+  process.exit(1);
+}
 server.on("error", (error) => {
   log(`Socket server failed: ${error.message}`);
   shutdown(1);
 });
-server.listen(socketPath, () => {
-  fs.chmodSync(socketPath, 0o600);
-  writeNative({
-    type: "host_ready",
-    host: NATIVE_HOST_NAME,
-    protocolVersion: 1,
-  });
+
+// The first browser up also answers on the legacy socket, for older clients.
+if (await claimable(legacySocketPath)) {
+  const legacy = net.createServer(handleClient);
+  try {
+    await listen(legacy, legacySocketPath);
+    servers.push({ server: legacy, path: legacySocketPath });
+    fs.writeFileSync(legacyOwnerPath(), bridgeName, { mode: 0o600 });
+    servers.push({ server: null, path: legacyOwnerPath() });
+    legacy.on("error", (error) => log(`Legacy socket failed: ${error.message}`));
+  } catch (error) {
+    log(`Legacy socket not claimed: ${error.message}`);
+  }
+}
+
+log(`Bridge for ${bridgeName} listening at ${socketPath}`);
+writeNative({
+  type: "host_ready",
+  host: NATIVE_HOST_NAME,
+  protocolVersion: 1,
+  browser: bridgeName,
 });
 
 function shutdown(exitCode) {
@@ -169,12 +229,19 @@ function shutdown(exitCode) {
     });
   }
   pending.clear();
-  server.close(() => {
-    if (fs.existsSync(socketPath)) {
-      fs.unlinkSync(socketPath);
-    }
-    process.exit(exitCode);
-  });
+  let open = servers.length;
+  if (open === 0) process.exit(exitCode);
+  for (const entry of servers) {
+    const close = entry.server ? (done) => entry.server.close(done) : (done) => done();
+    close(() => {
+      try {
+        if (fs.existsSync(entry.path)) fs.unlinkSync(entry.path);
+      } catch {
+        // Already gone.
+      }
+      if (--open === 0) process.exit(exitCode);
+    });
+  }
   setTimeout(() => process.exit(exitCode), 500).unref();
 }
 

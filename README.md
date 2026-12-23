@@ -126,6 +126,21 @@ Click the Latch toolbar icon. It should say **Connected**. Then ask your agent s
 Open my YouTube Studio tab, check my upload defaults, and tell me what is missing.
 ```
 
+## Several browsers at once
+
+Install Latch in more than one browser (say Brave and Chrome) and run `npm run install-host --
+--browser <name>` for each. Every browser gets its own bridge, `~/.latch/bridges/<browser>.sock`,
+named after the browser that started it; a second profile of the same browser becomes `chrome-2`.
+
+- Agents see them all in `browser_status` (`browsers`) and move between them with `browser_switch`,
+  or pass `browser` on any single call.
+- The CLI takes `--browser brave` and lists connected browsers with `latch browsers`.
+- `LATCH_BROWSER=chrome` sets the default for an MCP server or shell. Without it, the browser that
+  connected first is used.
+
+Tab ids, tab groups and agent names are per browser. The first browser up also answers on the old
+`~/.latch/bridge.sock`, so older MCP servers and CLIs keep working against it.
+
 ## Agents and tab groups
 
 Every request carries an agent name. That name titles the Chrome tab group holding the agent's tabs.

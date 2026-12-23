@@ -25,6 +25,16 @@ instead — ask for `Claude Code` while another Claude Code is running and you b
 Call `browser_status` to see the name you actually hold, and use that name when you tell the user
 which tab group is yours. Do not try to take the plain name back.
 
+## Several browsers
+
+More than one browser can be connected at once — for example Brave and Chrome, each with Latch
+installed. `browser_status` lists them under `browsers`, marking the one you are using `selected`.
+Call `browser_switch` with a name (`brave`, `chrome`) to move your session to another browser; pass
+`browser` on a single call to use one just for that call. Each browser has its own tabs, its own tab
+group for you, and its own tab ids — never pass a tab id from one browser to the other. When the user
+names a browser ("in Chrome"), switch to it first. `BROWSER_NOT_CONNECTED` means that browser is not
+open or its Latch extension is off; tell the user rather than retrying.
+
 ## Work inside your own tab group
 
 Your tab group is your workspace, and it is the only place you can work. Everything you open goes

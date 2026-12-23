@@ -5,7 +5,7 @@ import process from "node:process";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { bridgeDirectory, bridgeSocketPath, NATIVE_HOST_NAME } from "./bridge-path.js";
-import { callBridge, isBridgeUnavailable } from "./bridge-client.js";
+import { callBridge, isBridgeUnavailable, listBridges } from "./bridge-client.js";
 import {
   extensionIdFromManifest,
   installedNativeHostPath,
@@ -188,6 +188,8 @@ export async function diagnose({ root = projectRoot, probeBridge = true, status 
     socketPath,
     socketExists: process.platform === "win32" ? null : fs.existsSync(socketPath),
     bridgeDirectory: bridgeDirectory(),
+    // Every browser with a live bridge, the default (first started) first.
+    browsers: (await listBridges().catch(() => [])).map((bridge) => bridge.name),
     nativeHost: {
       manifests: manifests.filter((entry) => entry.installed).map(({ browser, path: file, allowsExtension, launcherExists }) => ({
         browser,

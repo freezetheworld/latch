@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 import { resolveAgentName, resolveSessionId } from "../server/agent-identity.js";
-import { callBridge, isBridgeUnavailable } from "../server/bridge-client.js";
+import { callBridge, isBridgeUnavailable, listBridges } from "../server/bridge-client.js";
 import { diagnose, summarizeProblems } from "../server/doctor.js";
 import { agentLogPath, formatLogEntry, logToolCall, readAgentLog, sessionLoggingEnabled } from "../server/session-log.js";
 import { validateUploadPaths } from "../server/upload-paths.js";
@@ -12,6 +12,7 @@ const USAGE = `Usage: latch [--agent NAME] <command> [options]
 
 Commands:
   status                              Check bridge connection, versions and attached tabs
+  browsers                            List connected browsers (use one with --browser NAME)
   doctor                              Diagnose the install: Chrome, extension, native host, versions
   tabs                                List all Chrome tabs
   attach [--tab-id N]                 Attach to a tab (active tab if no ID)
@@ -50,6 +51,8 @@ Options:
   --agent NAME      Name this agent. Becomes the title of the Chrome tab group
                     holding its tabs, so several agents can share one profile.
                     Defaults to $LATCH_AGENT, then an auto-detected name.
+  --browser NAME    Connected browser to use, e.g. brave or chrome. Defaults to
+                    $LATCH_BROWSER, then the browser that connected first.
   --tab-id N        Chrome tab ID, in this agent's own tab group (uses the active
                     attached tab in that group if omitted)
   --ref eN          Element reference from snapshot (e.g. e12)
@@ -65,6 +68,7 @@ Options:
 // or a literal value the flag sets.
 const OPTIONS = {
   "--agent": ["agent", "string"],
+  "--browser": ["browser", "string"],
   "--last": ["last", "int"],
   "--log": ["log", true],
   "--continue-on-error": ["stopOnError", false],
@@ -180,7 +184,7 @@ function buildParams(command, options, positional) {
   // Every request names its agent; the extension groups tabs by that name.
   // The session id lets the extension tell two shells running the same agent
   // apart, so the second one gets a callsign instead of a duplicate name.
-  const { agent, save: _save, allowSensitive, networkIdleMs, clip, log: _log, last: _last, ...rest } = options;
+  const { agent, browser: _browser, save: _save, allowSensitive, networkIdleMs, clip, log: _log, last: _last, ...rest } = options;
   const p = { ...rest, agent: resolveAgentName(agent), session: resolveSessionId() };
   if (networkIdleMs !== undefined) p.networkIdle = { idleMs: networkIdleMs };
   if (clip) {
@@ -320,6 +324,15 @@ async function main() {
   const { command, options, positional } = parseArgs(process.argv);
   if (command === "doctor") return runDoctor();
   if (command === "log") return runLog(options);
+  if (command === "browsers") {
+    const bridges = await listBridges();
+    process.stdout.write(
+      bridges.length
+        ? bridges.map((bridge, index) => `${bridge.name}${index === 0 ? "  (default)" : ""}`).join("\n") + "\n"
+        : "No browser is connected to Latch.\n",
+    );
+    return;
+  }
   const method = COMMAND_MAP[command];
   if (!method) fail(`Unknown command: ${command}\n\n${USAGE}`);
   const params = buildParams(command, options, positional);
@@ -330,7 +343,7 @@ async function main() {
     const log = options.log === true || sessionLoggingEnabled();
     let result;
     try {
-      result = await callBridge(method, params);
+      result = await callBridge(method, params, { browser: options.browser ?? process.env.LATCH_BROWSER });
     } catch (error) {
       if (log) logToolCall({ agent: params.agent, session: params.session, tool: method, params, startedAt, error });
       throw error;

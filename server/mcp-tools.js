@@ -3,7 +3,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { resolveAgentName, resolveSessionId } from "./agent-identity.js";
-import { bridgeTimeoutFor, callBridge as callBridgeSocket, isBridgeUnavailable } from "./bridge-client.js";
+import { bridgeTimeoutFor, callBridge as callBridgeSocket, isBridgeUnavailable, listBridges, resolveBridge } from "./bridge-client.js";
+import { normalizeBrowserName } from "./bridge-path.js";
 import { diagnose, packageVersion, repoExtensionInfo, summarizeProblems } from "./doctor.js";
 import { logToolCall, sessionLoggingEnabled } from "./session-log.js";
 import { validateUploadPaths } from "./upload-paths.js";
@@ -20,6 +21,8 @@ const INSTRUCTIONS = [
   "When you pick a point from a screenshot, pass the image pixel as { x, y, fromScreenshot: true }: Latch converts it, including downscaling and scrolling since.",
   "Check `hit` on click results. Prefer browser_snapshot over browser_screenshot when text is enough.",
   "Logins, CAPTCHAs, payments and 2FA go to the user with browser_handoff; never type passwords yourself.",
+  "Several browsers can be connected (e.g. brave and chrome). browser_status lists them; browser_switch picks the one " +
+    "your later calls use, or pass `browser` on a single call. Tab ids belong to one browser.",
   "On any connection error call browser_status and relay its `problems` fix to the user.",
 ].join("\n");
 
@@ -38,7 +41,11 @@ const PROGRESS_INTERVAL_MS = 10_000;
  * MCP progress notifications when the client asked for them, so a client that
  * resets its request timeout on progress does not give up first.
  */
-async function callBridge(method, params = {}, extra) {
+// The browser this session works in: set by browser_switch, else $LATCH_BROWSER,
+// else whichever connected browser started first.
+let selectedBrowser = normalizeBrowserName(process.env.LATCH_BROWSER) || null;
+
+async function callBridge(method, params = {}, extra, browser = selectedBrowser) {
   const progressToken = extra?._meta?.progressToken;
   let ticker = null;
   if (progressToken !== undefined && extra?.sendNotification) {
@@ -56,7 +63,7 @@ async function callBridge(method, params = {}, extra) {
   const startedAt = Date.now();
   const log = sessionLoggingEnabled() && method !== "browser_status";
   try {
-    const result = await callBridgeSocket(method, params, { timeoutMs: bridgeTimeoutFor(method, params) });
+    const result = await callBridgeSocket(method, params, { timeoutMs: bridgeTimeoutFor(method, params), browser });
     if (log) logToolCall({ agent: params.agent, session: params.session, tool: method, params, startedAt, result });
     return result;
   } catch (error) {
@@ -139,21 +146,34 @@ function annotationsFor(name, title) {
   };
 }
 
+const optionalBrowser = z
+  .string()
+  .optional()
+  .describe(
+    "Which connected browser to use for this call only, e.g. brave or chrome. Omit to use the session's " +
+      "browser (see browser_switch).",
+  );
+
 function registerBrowserTool(name, definition, method = name) {
   const { prepare, ...toolDefinition } = definition;
   const definitionWithAgent = {
     ...toolDefinition,
     annotations: annotationsFor(name, definition.title),
-    inputSchema: { ...(definition.inputSchema ?? {}), agent: optionalAgent },
+    inputSchema: { ...(definition.inputSchema ?? {}), agent: optionalAgent, browser: optionalBrowser },
   };
   server.registerTool(name, definitionWithAgent, async (params, extra) => {
     try {
-      const { agent, ...rest } = params ?? {};
+      const { agent, browser, ...rest } = params ?? {};
       // `prepare` runs on this machine before anything reaches Chrome, e.g. to
       // validate upload paths.
       const prepared = prepare ? await prepare(rest) : rest;
       return jsonToolResult(
-        await callBridge(method, { ...prepared, agent: resolveAgentName(agent), session: SESSION_ID }, extra),
+        await callBridge(
+          method,
+          { ...prepared, agent: resolveAgentName(agent), session: SESSION_ID },
+          extra,
+          browser ?? selectedBrowser,
+        ),
       );
     } catch (error) {
       return errorToolResult(error);
@@ -183,38 +203,106 @@ const optionalTarget = {
   selector: z.string().optional().describe("CSS selector, including inside open shadow roots. Prefer a snapshot ref when available."),
 };
 
+/** One browser_status per connected browser, in parallel. */
+async function statusOfBrowsers(agent) {
+  const bridges = await listBridges();
+  return Promise.all(
+    bridges.map(async (bridge) => {
+      try {
+        const status = await callBridgeSocket("browser_status", { agent, session: SESSION_ID }, { timeoutMs: 10_000, socketPath: bridge.socketPath });
+        return { name: bridge.name, status };
+      } catch (error) {
+        return { name: bridge.name, error: error?.message ?? String(error) };
+      }
+    }),
+  );
+}
+
+function browserSummaries(entries, current) {
+  return entries.map(({ name, status, error }) => ({
+    name,
+    selected: name === current,
+    connected: Boolean(status?.connected),
+    ...(status?.extension?.version ? { extensionVersion: status.extension.version } : {}),
+    ...(status ? { tabs: status.tabs?.length ?? 0, attachedTabs: status.attachedTabIds?.length ?? 0 } : {}),
+    ...(error ? { error } : {}),
+  }));
+}
+
 server.registerTool(
   "browser_status",
   {
     title: "Browser connection status",
     description:
       "Check that Latch works before browser work, or after any connection error. Reports whether " +
-      "the extension is connected, the name you actually hold, your attached tabs, and — when " +
-      "something is wrong — a `problems` list that tells apart Chrome being closed, the extension " +
-      "being disabled or outdated (needs a reload), and the native host not being registered, each " +
-      "with a fix to relay to the user. Never fails just because Chrome is unreachable.",
-    inputSchema: { agent: optionalAgent },
+      "the extension is connected, the name you actually hold, your attached tabs, every connected " +
+      "browser (`browsers`, with the one you are using marked `selected`), and — when something is " +
+      "wrong — a `problems` list that tells apart the browser being closed, the extension being " +
+      "disabled or outdated (needs a reload), and the native host not being registered, each with a " +
+      "fix to relay to the user. Never fails just because the browser is unreachable.",
+    inputSchema: { agent: optionalAgent, browser: optionalBrowser },
     annotations: annotationsFor("browser_status", "Browser connection status"),
   },
-  async (params, extra) => {
+  async (params) => {
     const agent = resolveAgentName(params?.agent);
-    let status = null;
+    const entries = await statusOfBrowsers(agent);
+    let current = null;
+    let socketPath = null;
     try {
-      status = await callBridgeSocket("browser_status", { agent, session: SESSION_ID }, { timeoutMs: 10_000 });
+      ({ name: current, socketPath } = await resolveBridge(params?.browser ?? selectedBrowser));
     } catch (error) {
-      if (!isBridgeUnavailable(error) && error?.code !== "BRIDGE_TIMEOUT") return errorToolResult(error);
+      if (!isBridgeUnavailable(error) && error?.code !== "BROWSER_NOT_CONNECTED") return errorToolResult(error);
     }
+    const status = entries.find((entry) => entry.name === current)?.status ?? null;
     const report = await diagnose({ probeBridge: false, status: status ?? undefined });
     const repo = repoExtensionInfo();
+    const wanted = normalizeBrowserName(params?.browser ?? selectedBrowser);
+    const problems = [...report.problems];
+    if (wanted && !current) {
+      problems.unshift({
+        code: "BROWSER_NOT_CONNECTED",
+        message: `${wanted} is not connected to Latch.`,
+        fix: `Open ${wanted} with the Latch extension enabled, or browser_switch to a connected browser.`,
+      });
+    }
     return jsonToolResult({
       ...(status ?? { connected: false, agent }),
+      browser: current,
+      browsers: browserSummaries(entries, current),
       server: { version: VERSION, extensionBuild: repo.build },
-      socketPath: report.socketPath,
+      socketPath: socketPath ?? report.socketPath,
       nativeHostManifests: report.nativeHost.manifests.map((entry) => entry.path),
       profiles: report.profiles.map(({ browser, name, path: dir, enabled }) => ({ browser, name, path: dir, enabled })),
-      ok: Boolean(status) && report.ok,
-      problems: report.problems,
+      ok: Boolean(status) && problems.length === 0,
+      problems,
     });
+  },
+);
+
+server.registerTool(
+  "browser_switch",
+  {
+    title: "Switch browser",
+    description:
+      "Choose which connected browser (for example brave or chrome) this session's later calls use. " +
+      "Each browser has its own tabs, tab ids, and tab group for you; tab ids from one browser mean " +
+      "nothing in another. Returns the connected browsers. To use another browser for a single call, " +
+      "pass `browser` on that call instead.",
+    inputSchema: {
+      browser: z.string().min(1).describe("Browser name from browser_status `browsers`, e.g. brave or chrome."),
+      agent: optionalAgent,
+    },
+    annotations: { title: "Switch browser", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async (params) => {
+    try {
+      const bridge = await resolveBridge(params.browser);
+      selectedBrowser = bridge.name;
+      const entries = await statusOfBrowsers(resolveAgentName(params.agent));
+      return jsonToolResult({ browser: bridge.name, browsers: browserSummaries(entries, bridge.name) });
+    } catch (error) {
+      return errorToolResult(error);
+    }
   },
 );
 
@@ -585,6 +673,7 @@ server.registerTool(
       format: z.enum(["jpeg", "png", "webp"]).default("jpeg"),
       quality: z.number().int().min(1).max(100).default(80).describe("JPEG/WebP quality."),
       agent: optionalAgent,
+      browser: optionalBrowser,
     },
     annotations: annotationsFor("browser_screenshot", "Capture a page screenshot"),
   },
@@ -592,11 +681,12 @@ server.registerTool(
     try {
       // Registered directly rather than through registerBrowserTool because it
       // returns image content, so the agent is resolved here too.
-      const { agent, ...rest } = params ?? {};
+      const { agent, browser, ...rest } = params ?? {};
       const result = await callBridge(
         "browser_screenshot",
         { ...rest, agent: resolveAgentName(agent), session: SESSION_ID },
         extra,
+        browser ?? selectedBrowser,
       );
       return {
         content: [
