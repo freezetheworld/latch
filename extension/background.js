@@ -510,6 +510,14 @@ async function getAgentGroup(groupId, windowId, agent) {
 
 async function placeTabInAgentGroup(tabId, agent) {
   const tab = await chrome.tabs.get(tabId);
+  // Brave crashes outright when a tab in a window.open() popup is grouped
+  // (brave/brave-browser#59347). Popups stay ungrouped; the recorded owner
+  // keeps them reachable by the agent whose tab opened them.
+  if ((await chrome.windows.get(tab.windowId)).type !== "normal") {
+    tabAgents.set(tabId, agent);
+    return null;
+  }
+
   const key = groupKey(tab.windowId, agent);
   let group = await getAgentGroup(agentGroupsByKey.get(key), tab.windowId, agent);
 

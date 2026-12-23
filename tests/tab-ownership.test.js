@@ -17,6 +17,7 @@ function loadBackground({ localSettings = {} } = {}) {
 
   const tabs = new Map();
   const groups = new Map();
+  const popupWindows = new Set();
   let nextTabId = 100;
   let nextGroupId = 900;
 
@@ -95,7 +96,10 @@ function loadBackground({ localSettings = {} } = {}) {
         return { ...groups.get(id) };
       },
     },
-    windows: { update: async () => ({}) },
+    windows: {
+      update: async () => ({}),
+      get: async (id) => ({ id, type: popupWindows.has(id) ? "popup" : "normal" }),
+    },
     runtime: {
       onMessage: listener(),
       onInstalled: listener(),
@@ -147,6 +151,7 @@ function loadBackground({ localSettings = {} } = {}) {
     addTab,
     tabs,
     groups,
+    popupWindows,
     groupTitleOf: (tabId) => groups.get(tabs.get(tabId).groupId)?.title ?? null,
     setActive(tabId) {
       for (const tab of tabs.values()) tab.active = tab.id === tabId;
@@ -562,4 +567,18 @@ test("polite mode defers actions while the user is active, not while the agent i
   latch.userInputSeen(quiet);
   const closed = await call("browser_close_tab", { tabId: quiet });
   assert.equal(closed.closed, true);
+});
+
+test("a popup-window tab is controlled by its agent but never grouped", async () => {
+  // Grouping one crashes Brave: brave/brave-browser#59347.
+  const latch = loadBackground();
+  latch.popupWindows.add(2);
+  const popupTab = latch.addTab({ windowId: 2 });
+
+  const attached = await latch.attachTab(popupTab, "Popup Agent");
+
+  assert.equal(attached.attached, true);
+  assert.equal(attached.groupId, null);
+  assert.equal(latch.tabs.get(popupTab).groupId, -1);
+  assert.equal(await latch.ownerOfTab(popupTab), "Popup Agent");
 });
