@@ -32,7 +32,9 @@ export function createFixtureServer() {
       response.writeHead(404).end("not found");
       return;
     }
-    response.writeHead(200, { "content-type": TYPES[path.extname(file)] ?? "application/octet-stream" });
+    // ?csp=strict mimics sites whose CSP blocks inline styles (Latch's overlay must survive it).
+    const csp = url.searchParams.get("csp") === "strict" ? { "content-security-policy": "style-src 'self'" } : {};
+    response.writeHead(200, { "content-type": TYPES[path.extname(file)] ?? "application/octet-stream", ...csp });
     fs.createReadStream(file).pipe(response);
   });
 }

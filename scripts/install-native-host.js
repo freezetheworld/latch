@@ -100,6 +100,7 @@ export function nativeMessagingDirectory({ browser, platform = process.platform,
       chrome: "Google/Chrome",
       "chrome-beta": "Google/Chrome Beta",
       chromium: "Chromium",
+      brave: "BraveSoftware/Brave-Browser",
     };
     const productDirectory = productDirectories[browser];
     if (!productDirectory) {
@@ -113,6 +114,7 @@ export function nativeMessagingDirectory({ browser, platform = process.platform,
       chrome: "google-chrome",
       "chrome-beta": "google-chrome-beta",
       chromium: "chromium",
+      brave: "BraveSoftware/Brave-Browser",
     };
     const productDirectory = productDirectories[browser];
     if (!productDirectory) {

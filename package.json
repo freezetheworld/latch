@@ -1,6 +1,6 @@
 {
   "name": "latch",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Latch onto any signed-in Chrome tab. Any local agent can drive Chrome, each in its own named tab group.",
   "license": "MIT",
   "author": "freezetheworld",

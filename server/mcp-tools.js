@@ -10,10 +10,26 @@ import { validateUploadPaths } from "./upload-paths.js";
 
 const VERSION = packageVersion() ?? "0.0.0";
 
-const server = new McpServer({
-  name: "latch",
-  version: VERSION,
-});
+// Shown to the agent once, up front (Claude Code puts it in the system
+// prompt), so the working loop is known before the first call.
+const INSTRUCTIONS = [
+  "Latch drives the user's real, signed-in Chrome. You work only in your own tab group.",
+  "Loop: browser_open the URL -> browser_snapshot -> act on snapshot refs (browser_click/type/press_key) -> " +
+    "read the action's `effect`, or browser_snapshot with diff: true. Use browser_wait_for instead of polling.",
+  "Target elements by ref (e12) from the latest snapshot; use selectors second and x/y only for canvases, maps and other surfaces with no element.",
+  "When you pick a point from a screenshot, pass the image pixel as { x, y, fromScreenshot: true }: Latch converts it, including downscaling and scrolling since.",
+  "Check `hit` on click results. Prefer browser_snapshot over browser_screenshot when text is enough.",
+  "Logins, CAPTCHAs, payments and 2FA go to the user with browser_handoff; never type passwords yourself.",
+  "On any connection error call browser_status and relay its `problems` fix to the user.",
+].join("\n");
+
+const server = new McpServer(
+  {
+    name: "latch",
+    version: VERSION,
+  },
+  { instructions: INSTRUCTIONS },
+);
 
 const PROGRESS_INTERVAL_MS = 10_000;
 
@@ -62,7 +78,8 @@ async function callBridge(method, params = {}, extra) {
 
 function jsonToolResult(result) {
   return {
-    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+    // Compact JSON: indentation costs the agent tokens and tells it nothing.
+    content: [{ type: "text", text: JSON.stringify(result) }],
   };
 }
 
@@ -74,7 +91,7 @@ function errorToolResult(error) {
   if (error?.details && typeof error.details === "object") Object.assign(body, error.details);
   return {
     isError: true,
-    content: [{ type: "text", text: JSON.stringify(body, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify(body) }],
   };
 }
 
@@ -105,10 +122,28 @@ function prepareUpload({ paths, allowSensitive, files: _ignored, ...rest }) {
   return { ...rest, files: validateUploadPaths(paths, { allowSensitive: allowSensitive === true }) };
 }
 
+// Hints for the client: read-only tools can be approved or run in parallel
+// more freely; destructive ones deserve a second look.
+const READ_ONLY_TOOLS = new Set([
+  "browser_status", "browser_tabs", "browser_snapshot", "browser_screenshot", "browser_console",
+  "browser_network", "browser_wait_for", "browser_download_wait",
+]);
+const DESTRUCTIVE_TOOLS = new Set(["browser_close_tab", "browser_evaluate", "browser_upload", "browser_batch"]);
+
+function annotationsFor(name, title) {
+  return {
+    title,
+    readOnlyHint: READ_ONLY_TOOLS.has(name),
+    destructiveHint: DESTRUCTIVE_TOOLS.has(name),
+    openWorldHint: true,
+  };
+}
+
 function registerBrowserTool(name, definition, method = name) {
   const { prepare, ...toolDefinition } = definition;
   const definitionWithAgent = {
     ...toolDefinition,
+    annotations: annotationsFor(name, definition.title),
     inputSchema: { ...(definition.inputSchema ?? {}), agent: optionalAgent },
   };
   server.registerTool(name, definitionWithAgent, async (params, extra) => {
@@ -159,6 +194,7 @@ server.registerTool(
       "being disabled or outdated (needs a reload), and the native host not being registered, each " +
       "with a fix to relay to the user. Never fails just because Chrome is unreachable.",
     inputSchema: { agent: optionalAgent },
+    annotations: annotationsFor("browser_status", "Browser connection status"),
   },
   async (params, extra) => {
     const agent = resolveAgentName(params?.agent);
@@ -251,7 +287,7 @@ registerBrowserTool("browser_scroll", {
       .describe("Pixels to scroll for down/up/left/right. Defaults to one screenful with overlap."),
     ref: z.string().optional().describe("Element ref from browser_snapshot. A scrollable container is scrolled itself; anything else is brought into view."),
     selector: z.string().optional().describe("CSS selector, used the same way as ref."),
-    tabId: z.number().optional().describe("Chrome tab ID. Defaults to the active attached tab."),
+    tabId: optionalTabId,
   },
 }, "browser_scroll");
 
@@ -273,6 +309,14 @@ const pointerFields = {
   y: z.number().optional().describe("Viewport Y in CSS pixels."),
   offsetX: z.number().optional().describe("With ref or selector: X offset from the element's top-left corner, to hit a point inside it (for example on a canvas)."),
   offsetY: z.number().optional().describe("With ref or selector: Y offset from the element's top-left corner."),
+  fromScreenshot: z
+    .boolean()
+    .optional()
+    .describe(
+      "x/y are pixels in your last browser_screenshot image of this tab, exactly as you read them off the image. " +
+        "Latch maps them to the page, accounting for downscaling, the image's origin, and scrolling since. " +
+        "Use this whenever you pick a point from a screenshot.",
+    ),
 };
 const modifiersField = z
   .array(z.enum(["Ctrl", "Control", "Shift", "Alt", "Meta", "Cmd"]))
@@ -280,7 +324,7 @@ const modifiersField = z
   .describe("Modifier keys held during the action.");
 const pointTarget = z
   .object({ ...optionalTarget, ...pointerFields })
-  .describe("A point: { ref } or { selector } (optionally with offsetX/offsetY), or { x, y } in viewport CSS pixels.");
+  .describe("A point: { ref } or { selector } (optionally with offsetX/offsetY), { x, y } in viewport CSS pixels, or { x, y, fromScreenshot: true } in screenshot pixels.");
 
 registerBrowserTool("browser_click", {
   title: "Click a page element or point",
@@ -527,8 +571,8 @@ server.registerTool(
       "JPEG at most 1280 px wide, which is plenty for reading a page; raise maxWidth or use png only " +
       "when fine detail matters, and prefer browser_snapshot when text is enough. The result gives " +
       "scale (image pixels per CSS pixel) and origin (viewport CSS pixels of the image's top-left): " +
-      "the point (px, py) in the image is { x: origin.x + px / scale, y: origin.y + py / scale } for " +
-      "browser_click, browser_hover, and browser_drag.",
+      "to click something you see in the image, pass its image pixel as { x, y, fromScreenshot: true } to " +
+      "browser_click, browser_hover, or browser_drag. Latch's own cursor overlay is hidden in the capture.",
     inputSchema: {
       tabId: optionalTabId,
       fullPage: z.boolean().default(false),
@@ -542,6 +586,7 @@ server.registerTool(
       quality: z.number().int().min(1).max(100).default(80).describe("JPEG/WebP quality."),
       agent: optionalAgent,
     },
+    annotations: annotationsFor("browser_screenshot", "Capture a page screenshot"),
   },
   async (params, extra) => {
     try {

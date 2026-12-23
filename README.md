@@ -100,7 +100,7 @@ npm run install-host
 This writes a native-messaging manifest into Chrome's user-level config and stages the host runtime
 under `~/.latch/runtime`. No administrator privileges are needed. **Restart Chrome afterwards.**
 
-For other browsers pass `--browser chrome-beta` or `--browser chromium`. If you removed the manifest
+For other browsers pass `--browser chrome-beta`, `--browser chromium` or `--browser brave`. If you removed the manifest
 key or repackaged the extension, pass `--extension-id YOUR_ID`.
 
 > **macOS note:** the runtime is staged outside your checkout on purpose. Chrome's sandbox cannot
@@ -341,7 +341,9 @@ Every tool accepts an optional `agent` parameter.
 Pointer tools take `{ x, y }` in **CSS pixels of the visible viewport** — the same space as the
 `bounds` in a snapshot. Screenshots are in device pixels, so each one returns `devicePixelRatio` and
 `scale` (screenshot pixels per CSS pixel) and `origin` (the viewport point at the image's top-left):
-a point at `(px, py)` in the image is `{ x: origin.x + px / scale, y: origin.y + py / scale }`. Every pointer tool returns `hit`, the element actually under the
+a point at `(px, py)` in the image is `{ x: origin.x + px / scale, y: origin.y + py / scale }`, or
+simply pass `{ x: px, y: py, fromScreenshot: true }` and Latch does that conversion itself, including
+any scrolling since the capture. Latch's own cursor overlay is hidden while a screenshot is taken. Every pointer tool returns `hit`, the element actually under the
 point (through open shadow roots), so an agent can check it hit what it meant to. Use coordinates
 only for canvases, WebGL, maps and similar surfaces; everywhere else a ref or selector is sturdier.
 

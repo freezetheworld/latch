@@ -98,7 +98,8 @@ Errors come back as JSON: `{ "error": "...", "code": "..." }`. A failed `browser
   `selector`, `urlMatches`, `networkIdle`. On timeout, read the screen summary in the error before
   doing anything else — it often shows an error message or dialog.
 - Screenshots default to a small JPEG. Prefer snapshots for text; screenshot one element with `ref`
-  when you need to see it, and raise `maxWidth` or use `png` only for fine detail.
+  when you need to see it, and raise `maxWidth` or use `png` only for fine detail. Latch's own cursor
+  is left out of the image, so what you see is the page itself.
 - `elements` only ever describes what is on screen. Check `scroll` in the snapshot before concluding
   a page has no more content, and `textTruncated` before concluding you have read all of it.
 - Use `browser_evaluate` only when snapshot-based actions are insufficient.
@@ -111,10 +112,11 @@ Errors come back as JSON: `{ "error": "...", "code": "..." }`. A failed `browser
   local files from page JavaScript and never try to open the native file picker. With no target it
   uses the page's only file input (it may be hidden). If the input only appears after clicking an
   “Upload” button, pass that button as `clickRef`. Upload only files the user asked you to upload.
-- **Coordinates:** use `{ x, y }` (viewport CSS pixels) only for canvases, WebGL, maps and similar
-  surfaces with no element to target. Convert from a screenshot point `(px, py)` with
-  `{ x: origin.x + px / scale, y: origin.y + py / scale }`. Check the returned `hit` to confirm you
-  hit what you meant.
+- **Coordinates:** use `{ x, y }` only for canvases, WebGL, maps and similar surfaces with no
+  element to target. When you pick the point from a screenshot, pass the image pixel exactly as you
+  see it with `fromScreenshot: true` — `{ x: 412, y: 230, fromScreenshot: true }` — and Latch maps it
+  onto the page, including downscaling and any scrolling since the capture. Plain `{ x, y }` is
+  viewport CSS pixels. Check the returned `hit` to confirm you hit what you meant.
 - **Drags:** `browser_drag` with `from`/`to` for sliders, markers, sortable lists, and drag-and-drop.
 - **Keys:** `browser_press_key` takes combos (`Ctrl+A`, `Shift+Tab`, `Meta+Enter`) and `repeat`.
   `browser_type` inserts text in one step; pass `delayMs` for fields that react per keystroke and

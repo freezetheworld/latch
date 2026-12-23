@@ -23,7 +23,7 @@ import {
 
 export const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const REQUIRED_PACKAGES = ["@modelcontextprotocol/sdk", "zod"];
-const BROWSERS = ["chrome", "chrome-beta", "chromium"];
+const BROWSERS = ["chrome", "chrome-beta", "chromium", "brave"];
 
 function readJson(file) {
   try {
@@ -137,7 +137,7 @@ export function browserIsRunning(platform = process.platform) {
   if (result.status !== 0) return null;
   return result.stdout
     .split("\n")
-    .some((line) => /(^|\/)(chrome|chromium|chromium-browser|google-chrome|Google Chrome)( Beta)?$/i.test(line.trim()));
+    .some((line) => /(^|\/)(chrome|chromium|chromium-browser|google-chrome|Google Chrome|brave|brave-browser|Brave Browser)( Beta)?$/i.test(line.trim()));
 }
 
 function lastHostLaunch() {
@@ -224,7 +224,7 @@ export async function diagnose({ root = projectRoot, probeBridge = true, status 
       manifests.some((entry) => entry.installed)
         ? "A native-host manifest exists but does not point at this extension or its launcher is missing."
         : "The native-messaging host is not registered with any Chrome-family browser.",
-      "Run \"npm run install-host\" (add --browser chromium or chrome-beta if needed), then restart Chrome.",
+      "Run \"npm run install-host\" (add --browser chromium, chrome-beta or brave if needed), then restart Chrome.",
     );
   } else if (registered.length && !report.nativeHost.runtimeCurrent) {
     problem(

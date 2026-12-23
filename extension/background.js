@@ -574,6 +574,7 @@ async function clearTabOwnership(tabId, reason) {
   const wasAttached = attachedTabs.delete(tabId);
   pendingDialogs.delete(tabId);
   cursorPositions.delete(tabId);
+  lastScreenshots.delete(tabId);
   consoleMessages.delete(tabId);
   networkEntries.delete(tabId);
   await removeFromAgentGroup(tabId);
@@ -990,16 +991,32 @@ function renderLatchCursor(elementId, state) {
     host.id = elementId;
     host.dataset.latchCursor = "true";
     host.setAttribute("aria-hidden", "true");
-    host.style.cssText = [
-      "position:fixed",
-      "inset:0",
-      "width:100vw",
-      "height:100vh",
-      "z-index:2147483647",
-      "pointer-events:none",
-      "overflow:hidden",
-      "contain:layout style",
-    ].join(";");
+    // Set through the CSSOM, with !important: a strict style-src CSP does not
+    // block it, and page rules such as `div { transform: ... }` cannot reach it.
+    const hostStyle = {
+      all: "initial",
+      position: "fixed",
+      inset: "0",
+      margin: "0",
+      padding: "0",
+      border: "0",
+      width: "100vw",
+      height: "100vh",
+      "max-width": "none",
+      "max-height": "none",
+      background: "transparent",
+      "z-index": "2147483647",
+      "pointer-events": "none",
+      overflow: "hidden",
+      contain: "layout style",
+      display: "block",
+      visibility: "visible",
+    };
+    for (const [name, value] of Object.entries(hostStyle)) host.style.setProperty(name, value, "important");
+    // A manual popover lives in the top layer: above modal <dialog>s and
+    // fullscreen elements, and positioned against the viewport even when the
+    // page puts a transform or filter on <html>.
+    if (typeof host.showPopover === "function") host.setAttribute("popover", "manual");
     const root = host.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     // Every colour derives from --latch-accent, which the host sets per agent,
@@ -1029,7 +1046,7 @@ function renderLatchCursor(elementId, state) {
           opacity: 0;
           transform: translate3d(var(--latch-cursor-x, -2px), var(--latch-cursor-y, -2px), 0) scale(.94);
           transform-origin: 0 0;
-          transition: opacity 120ms ease, transform 320ms cubic-bezier(.22,1,.36,1);
+          transition: opacity 120ms ease, transform var(--latch-move-ms, 320ms) cubic-bezier(.22,1,.36,1);
           filter: drop-shadow(0 5px 10px rgba(0,0,0,.18));
         }
         #cursor.visible {
@@ -1070,6 +1087,7 @@ function renderLatchCursor(elementId, state) {
           transition: left 160ms ease, right 160ms ease;
         }
         #cursor.flip #badge { left: auto; right: 5px; }
+        #cursor.above #badge { top: -34px; }
         #mark {
           display: grid;
           place-items: center;
@@ -1145,6 +1163,10 @@ function renderLatchCursor(elementId, state) {
     const pointer = document.createElementNS(svgNamespace, "svg");
     pointer.id = "pointer";
     pointer.setAttribute("viewBox", "0 0 24 28");
+    // Intrinsic size as attributes too: without them an SVG whose stylesheet
+    // failed to apply renders at 300x150 or wider, the "giant cursor".
+    pointer.setAttribute("width", "24");
+    pointer.setAttribute("height", "28");
     pointer.setAttribute("aria-hidden", "true");
     const pointerPath = document.createElementNS(svgNamespace, "path");
     pointerPath.setAttribute("d", "M2.2 1.5 2.1 21l5.25-5.05 3.85 8.35 4.05-1.9-3.88-8.14 7.35-.35L2.2 1.5Z");
@@ -1181,9 +1203,43 @@ function renderLatchCursor(elementId, state) {
     footerText.append(footerName, footerTail);
     footer.append(footerDot, footerStatus, footerText);
 
-    root.append(style, edgeGlow, cursor, footer);
+    // A constructed stylesheet is CSSOM, which a strict style-src CSP does not
+    // block; a <style> element it would. Fall back only where unsupported.
+    let adopted = false;
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(style.textContent);
+      root.adoptedStyleSheets = [sheet];
+      adopted = true;
+    } catch {
+      // Older engine: use the <style> element below.
+    }
+    root.append(...(adopted ? [] : [style]), edgeGlow, cursor, footer);
     document.documentElement.append(host);
     created = true;
+  }
+
+  // Keep the overlay at 1:1 CSS pixels when the page zooms <html> (CSS zoom),
+  // or the arrow grows and lands zoom-times too far from the click point.
+  host.style.setProperty("zoom", "1", "important");
+  const pageZoom = Number(host.currentCSSZoom) || 1;
+  if (Math.abs(pageZoom - 1) > 0.001) host.style.setProperty("zoom", String(1 / pageZoom), "important");
+
+  // Re-enter the top layer when a modal dialog or fullscreen element opened
+  // after us, so the pointer is never drawn underneath it.
+  if (host.getAttribute("popover") === "manual") {
+    try {
+      const modal = document.querySelector(":modal") ?? document.fullscreenElement ?? null;
+      if (!host.matches(":popover-open")) {
+        host.showPopover();
+      } else if (modal && host.__latchRaisedFor !== modal) {
+        host.hidePopover();
+        host.showPopover();
+      }
+      host.__latchRaisedFor = modal;
+    } catch {
+      // Not connected yet, or popovers unsupported: z-index still applies.
+    }
   }
 
   const root = host.shadowRoot;
@@ -1207,37 +1263,49 @@ function renderLatchCursor(elementId, state) {
   root.getElementById("footer-name").textContent = String(state.agent || "Agent").slice(0, 36);
   footer.classList.add("active");
 
-  const viewportPadding = 10;
-  const target = {
-    x: Math.min(Math.max(Number(state.to?.x) || 0, viewportPadding), Math.max(viewportPadding, innerWidth - viewportPadding)),
-    y: Math.min(Math.max(Number(state.to?.y) || 0, viewportPadding), Math.max(viewportPadding, innerHeight - viewportPadding)),
+  // The arrow tip goes exactly where the input is dispatched. It is only kept
+  // inside the viewport; the badge flips instead of the tip moving off target.
+  const clampTo = (value, max, fallback) => {
+    const number = Number.isFinite(Number(value)) && value !== null ? Number(value) : fallback;
+    return Math.min(Math.max(number, 0), Math.max(0, max - 1));
   };
-  const from = {
-    x: Math.min(Math.max(Number(state.from?.x) || target.x, viewportPadding), Math.max(viewportPadding, innerWidth - viewportPadding)),
-    y: Math.min(Math.max(Number(state.from?.y) || target.y, viewportPadding), Math.max(viewportPadding, innerHeight - viewportPadding)),
+  const target = { x: clampTo(state.to?.x, innerWidth, 0), y: clampTo(state.to?.y, innerHeight, 0) };
+  const shown = cursor.classList.contains("visible");
+  const current = {
+    x: parseFloat(host.style.getPropertyValue("--latch-cursor-x")),
+    y: parseFloat(host.style.getPropertyValue("--latch-cursor-y")),
   };
+  const from = created || !Number.isFinite(current.x) || !Number.isFinite(current.y)
+    ? { x: clampTo(state.from?.x, innerWidth, target.x), y: clampTo(state.from?.y, innerHeight, target.y) }
+    : current;
+
+  // Travel time grows with distance, so short hops are quick and long ones readable.
+  const distance = Math.hypot(target.x - from.x, target.y - from.y);
+  const moveMs = document.hidden ? 0 : Math.round(Math.min(520, Math.max(140, 130 + distance * 0.45)));
+  host.style.setProperty("--latch-move-ms", `${moveMs}ms`);
 
   label.textContent = String(state.label || "Agent").slice(0, 36);
   cursor.classList.toggle("flip", target.x > innerWidth - 155);
-  cursor.classList.add("visible");
+  cursor.classList.toggle("above", target.y > innerHeight - 52);
   edgeGlow.classList.add("active");
 
-  if (created) {
+  if (created || !shown) {
+    // Start from the remembered spot without animating there first.
     host.style.setProperty("--latch-cursor-x", `${from.x}px`);
     host.style.setProperty("--latch-cursor-y", `${from.y}px`);
-    cursor.getBoundingClientRect();
   }
+  cursor.classList.add("visible");
+  // Flush styles, then set the target in the same task. No requestAnimationFrame:
+  // it never fires in a background tab, which left the pointer at its old spot.
+  cursor.getBoundingClientRect();
+  host.style.setProperty("--latch-cursor-x", `${target.x}px`);
+  host.style.setProperty("--latch-cursor-y", `${target.y}px`);
 
   if (state.pulse) {
     pulse.classList.remove("active");
     void pulse.offsetWidth;
     pulse.classList.add("active");
   }
-
-  requestAnimationFrame(() => {
-    host.style.setProperty("--latch-cursor-x", `${target.x}px`);
-    host.style.setProperty("--latch-cursor-y", `${target.y}px`);
-  });
 
   clearTimeout(host.__latchCursorHideTimer);
   host.__latchCursorHideTimer = setTimeout(() => {
@@ -1247,8 +1315,11 @@ function renderLatchCursor(elementId, state) {
     if (mark.textContent !== "✅") mark.textContent = "⏳";
   }, Math.max(350, Number(state.durationMs) || 1_000));
 
+  // With arrive: true, resolve once the pointer has reached the target, so the
+  // input is dispatched under the tip rather than ahead of it.
+  const waitMs = Math.max(Number(state.waitMs) || 0, state.arrive ? moveMs + 20 : 0);
   return new Promise((resolve) => {
-    setTimeout(() => resolve({ x: target.x, y: target.y }), Math.max(0, Number(state.waitMs) || 0));
+    setTimeout(() => resolve({ x: target.x, y: target.y, moveMs }), waitMs);
   });
 }
 
@@ -1271,6 +1342,7 @@ async function showLatchCursor(
     status = "working",
     pulse = false,
     waitMs = 0,
+    arrive = false,
     durationMs = 1_000,
   } = {},
 ) {
@@ -1293,6 +1365,7 @@ async function showLatchCursor(
         accent: accentRgbForAgent(agent),
         pulse,
         waitMs,
+        arrive,
         durationMs,
       }),
       { awaitPromise: true },
@@ -2068,6 +2141,52 @@ function regionOfTarget(target, refAttribute) {
   };
 }
 
+// tabId -> how the agent's last screenshot of that tab maps onto the document.
+const lastScreenshots = new Map();
+
+function setLatchOverlayVisibility(elementId, hidden) {
+  const host = document.getElementById(elementId);
+  if (host?.dataset.latchCursor !== "true") return false;
+  host.style.setProperty("visibility", hidden ? "hidden" : "visible", "important");
+  return true;
+}
+
+async function setLatchOverlayHidden(tabId, hidden) {
+  try {
+    return Boolean(await evaluate(tabId, functionExpression(setLatchOverlayVisibility, LATCH_CURSOR_ELEMENT_ID, hidden)));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Turns a point read off the agent's last screenshot of this tab (image pixels)
+ * into viewport CSS pixels, accounting for downscaling, the image's origin and
+ * any scrolling since it was taken.
+ */
+async function screenshotPointToViewport(tabId, target) {
+  const shot = lastScreenshots.get(tabId);
+  if (!shot) {
+    throw browserError("NO_SCREENSHOT", "fromScreenshot needs a browser_screenshot of this tab first.");
+  }
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url !== shot.url) {
+    throw browserError("STALE_SCREENSHOT", "The tab has navigated since your last screenshot. Take a new browser_screenshot.");
+  }
+  if (target.x < 0 || target.y < 0 || target.x > shot.width || target.y > shot.height) {
+    throw browserError(
+      "OUT_OF_VIEWPORT",
+      `(${target.x}, ${target.y}) is outside your last screenshot (${shot.width}x${shot.height} image pixels).`,
+    );
+  }
+  const metrics = await sendDebuggerCommand(tabId, "Page.getLayoutMetrics");
+  const view = metrics.cssLayoutViewport ?? metrics.layoutViewport ?? { pageX: 0, pageY: 0 };
+  return {
+    x: shot.docX + target.x / shot.scale - (view.pageX ?? 0),
+    y: shot.docY + target.y / shot.scale - (view.pageY ?? 0),
+  };
+}
+
 /**
  * Captures the viewport, the full page, one element, or a clip, downscaled to
  * maxWidth and encoded as JPEG by default: a 2560 px PNG costs several times
@@ -2123,9 +2242,26 @@ async function browserScreenshot(params, agent = DEFAULT_AGENT_NAME) {
       scale: clipScale,
     },
   };
-  const result = await sendDebuggerCommand(tabId, "Page.captureScreenshot", captureParams);
+  // The agent should see the page, not Latch's own pointer, badge and glow on top of it.
+  const overlayHidden = await setLatchOverlayHidden(tabId, true);
+  let result;
+  try {
+    result = await sendDebuggerCommand(tabId, "Page.captureScreenshot", captureParams);
+  } finally {
+    if (overlayHidden) await setLatchOverlayHidden(tabId, false);
+  }
   const tab = await chrome.tabs.get(tabId);
   const scale = Math.round(dpr * clipScale * 1000) / 1000;
+  // Remembered in document coordinates, so { x, y, fromScreenshot: true } still
+  // lands on the same spot after the page scrolls.
+  lastScreenshots.set(tabId, {
+    url: tab.url,
+    scale: dpr * clipScale,
+    docX: params.fullPage ? 0 : captureParams.clip.x,
+    docY: params.fullPage ? 0 : captureParams.clip.y,
+    width: Math.round(region.width * dpr * clipScale),
+    height: Math.round(region.height * dpr * clipScale),
+  });
   recordActivity(
     "read",
     `Captured ${params.ref || params.selector ? "element" : params.clip ? "clip" : params.fullPage ? "full-page" : "viewport"} screenshot`,
@@ -2610,6 +2746,12 @@ function describeElementAt(x, y, refAttribute) {
 }
 
 async function locatePoint(tabId, target) {
+  if (target?.fromScreenshot && !target.ref && !target.selector) {
+    if (!Number.isFinite(target.x) || !Number.isFinite(target.y)) {
+      throw browserError("INVALID_TARGET", "fromScreenshot needs x and y in screenshot image pixels.");
+    }
+    target = { ...target, ...(await screenshotPointToViewport(tabId, target)) };
+  }
   const point = await evaluate(
     tabId,
     functionExpression(
@@ -2667,7 +2809,7 @@ async function browserClick(params, agent = DEFAULT_AGENT_NAME) {
   const modifiers = modifierMask(params.modifiers);
   const { point, hit } = await locatePoint(tabId, params);
 
-  await showLatchCursor(tabId, { x: point.x, y: point.y, agent, status: "working", waitMs: 280, durationMs: 1_150 });
+  await showLatchCursor(tabId, { x: point.x, y: point.y, agent, status: "working", arrive: true, durationMs: 1_150 });
   await showLatchCursor(tabId, {
     x: point.x,
     y: point.y,
@@ -2713,7 +2855,7 @@ async function browserClick(params, agent = DEFAULT_AGENT_NAME) {
 async function browserHover(params, agent = DEFAULT_AGENT_NAME) {
   const tabId = await resolveAttachedTabId(params.tabId, agent);
   const { point, hit } = await locatePoint(tabId, params);
-  await showLatchCursor(tabId, { x: point.x, y: point.y, agent, label: `${agent} · Hover`, status: "working", durationMs: 800 });
+  await showLatchCursor(tabId, { x: point.x, y: point.y, agent, label: `${agent} · Hover`, status: "working", arrive: true, durationMs: 800 });
   await mouseEvent(tabId, "mouseMoved", point, { modifiers: modifierMask(params.modifiers) });
   await sleep(clamp(params.holdMs, 0, 5_000, 150));
   recordActivity("action", `Hovered ${describeTarget(params)}`, { tabId });
@@ -2782,7 +2924,7 @@ async function browserDrag(params, agent = DEFAULT_AGENT_NAME) {
   const holdMs = clamp(params.holdMs, 0, 5_000, 80);
   const modifiers = modifierMask(params.modifiers);
 
-  await showLatchCursor(tabId, { x: from.point.x, y: from.point.y, agent, label: `${agent} · Drag`, status: "working", waitMs: 200, durationMs: 900 });
+  await showLatchCursor(tabId, { x: from.point.x, y: from.point.y, agent, label: `${agent} · Drag`, status: "working", arrive: true, durationMs: 900 });
   const mode = await performDrag(tabId, from.point, to.point, { steps, holdMs, modifiers });
   await showLatchCursor(tabId, { x: to.point.x, y: to.point.y, agent, label: `${agent} · Drop`, status: "click", pulse: true, durationMs: 900 });
   recordActivity("action", `Dragged ${describeTarget(params.from)} to ${describeTarget(params.to)}`, { tabId });
@@ -3389,19 +3531,47 @@ function renderHandoffBanner(elementId, state) {
     host = document.createElement("div");
     host.id = elementId;
     host.dataset.latchCursor = "true";
-    host.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:2147483647;";
+    for (const [name, value] of Object.entries({ position: "fixed", top: "0", left: "0", right: "0", "z-index": "2147483647", margin: "0" })) {
+      host.style.setProperty(name, value, "important");
+    }
     const root = host.attachShadow({ mode: "open" });
-    root.innerHTML = `
-      <style>
+    // Built with DOM calls and a constructed stylesheet, never innerHTML or a
+    // <style> element: Trusted Types and strict CSP pages refuse those.
+    const css = `
         .bar { display:flex; align-items:center; gap:12px; padding:10px 16px;
           font:14px/1.4 system-ui,-apple-system,sans-serif; color:#fff;
           background:rgb(${state.accent}); box-shadow:0 2px 12px rgba(0,0,0,.25); }
         .msg { flex:1; }
         .who { font-weight:600; }
         button { font:inherit; font-weight:600; border:0; border-radius:6px; padding:6px 14px;
-          background:#fff; color:rgb(${state.accent}); cursor:pointer; }
-      </style>
-      <div class="bar"><span class="msg"><span class="who"></span> <span class="text"></span></span><button type="button">Done</button></div>`;
+          background:#fff; color:rgb(${state.accent}); cursor:pointer; }`;
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      root.adoptedStyleSheets = [sheet];
+    } catch {
+      const style = document.createElement("style");
+      style.textContent = css;
+      root.append(style);
+    }
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const msg = document.createElement("span");
+    msg.className = "msg";
+    const who = document.createElement("span");
+    who.className = "who";
+    const text = document.createElement("span");
+    text.className = "text";
+    msg.append(who, " ", text);
+    const done = document.createElement("button");
+    done.type = "button";
+    done.textContent = "Done";
+    // Inline fallback so the banner stays usable even if no stylesheet applied.
+    bar.style.setProperty("background", `rgb(${state.accent})`);
+    bar.style.setProperty("color", "#fff");
+    bar.style.setProperty("padding", "10px 16px");
+    bar.append(msg, done);
+    root.append(bar);
     root.querySelector("button").addEventListener("click", () => {
       try {
         window[state.binding](state.id);
@@ -3994,6 +4164,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
   attachingTabs.delete(tabId);
   cursorPositions.delete(tabId);
+  lastScreenshots.delete(tabId);
   consoleMessages.delete(tabId);
   networkEntries.delete(tabId);
   tabAgents.delete(tabId);
